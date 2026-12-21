@@ -8,7 +8,7 @@ A high-performance Rust-based webhook provider that enables [external-dns](https
 - **Full Njalla API Support** - Complete integration with Njalla's JSON-RPC 2.0 API
 - **External-DNS Compatible** - Implements the official webhook provider specification
 - **Production Ready** - Used in production Kubernetes clusters
-- **Docker & Kubernetes Native** - Multi-stage builds with minimal Alpine images
+- **Docker & Kubernetes Native** - Non-root container images
 - **Comprehensive Logging** - Structured logging with configurable levels
 - **High Performance** - Async/await with Tokio for concurrent operations
 - **Domain Filtering** - Control which domains can be managed
@@ -38,11 +38,14 @@ A high-performance Rust-based webhook provider that enables [external-dns](https
 ### Fastest Setup
 
 ```bash
+# Create a private network shared with external-dns
+docker network create external-dns
+
 # Run with Docker
 docker run -d \
   -e NJALLA_API_TOKEN=your-token-here \
   -e DOMAIN_FILTER=yourdomain.com \
-  -p 8888:8888 \
+  --network external-dns \
   ghcr.io/douglaz/njalla-webhook:latest
 ```
 
@@ -54,15 +57,15 @@ docker run -d \
 # Pull the latest image
 docker pull ghcr.io/douglaz/njalla-webhook:latest
 
-# Run with environment variables
+# Run on the same private network as external-dns
 docker run -d \
   --name njalla-webhook \
   -e NJALLA_API_TOKEN=your-token-here \
   -e DOMAIN_FILTER=example.com,example.org \
-  -e WEBHOOK_HOST=0.0.0.0 \
+  -e WEBHOOK_HOST=all \
   -e WEBHOOK_PORT=8888 \
   -e RUST_LOG=info \
-  -p 8888:8888 \
+  --network external-dns \
   ghcr.io/douglaz/njalla-webhook:latest
 
 # Check logs
@@ -72,24 +75,16 @@ docker logs njalla-webhook
 ### Using Docker Compose
 
 ```yaml
-version: '3.8'
 services:
   njalla-webhook:
     image: ghcr.io/douglaz/njalla-webhook:latest
     environment:
       NJALLA_API_TOKEN: ${NJALLA_API_TOKEN}
       DOMAIN_FILTER: example.com,example.org
-      WEBHOOK_HOST: 0.0.0.0
+      WEBHOOK_HOST: all
       WEBHOOK_PORT: 8888
       RUST_LOG: info
-    ports:
-      - "8888:8888"
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8888/healthz"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 ```
 
 ### From Source
@@ -115,33 +110,40 @@ nix build
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `NJALLA_API_TOKEN` | Your Njalla API token from njal.la/settings/api/ | - | ✅ Yes |
-| `WEBHOOK_HOST` | IP address to bind the webhook server | `0.0.0.0` | No |
-| `WEBHOOK_PORT` | Port for the webhook server | `8888` | No |
-| `DOMAIN_FILTER` | Comma-separated list of domains to manage | All domains | No |
-| `DRY_RUN` | Enable dry-run mode (log changes without applying) | `false` | No |
-| `CACHE_TTL_SECONDS` | DNS records cache TTL in seconds | `60` | No |
-| `GET_RECORDS_TIMEOUT_SECS` | Total deadline in seconds for GET /records, including domain discovery and retries. `0` disables it | Unset (no deadline) | No |
-| `NJALLA_MAX_RETRIES` | Retries for transient Njalla API failures (429, 5xx, network). Total attempts = retries + 1 | `3` | No |
-| `NJALLA_RETRY_BASE_MS` | Base delay (ms) for exponential backoff between retries (`base * 2^(retry-1)`, capped at 10s) | `500` | No |
-| `RUST_LOG` | Log level (trace, debug, info, warn, error) | `info` | No |
+| `WEBHOOK_HOST` | Bind address, `loopback`, or `all` | `loopback` (`all` in the images) | No |
+| `WEBHOOK_PORT` | Webhook port | `8888` | No |
+| `HEALTH_PORT` | Optional separate port for `/healthz` and `/ready` | Webhook port | No |
+| `HEALTH_HOST` | Bind address for a separate health listener | Same as `WEBHOOK_HOST` | No |
+| `DOMAIN_FILTER` | Comma-separated list of exact Njalla zones to manage | All account zones | No |
+| `DRY_RUN` | Validate the batch without writing records | `false` | No |
+| `NJALLA_API_URL` | Njalla JSON-RPC URL. Plain HTTP is allowed for loopback mocks | `https://njal.la/api/1/` | No |
+| `NJALLA_CONNECT_TIMEOUT_SECS` | Timeout to connect to Njalla | `3` | No |
+| `NJALLA_REQUEST_TIMEOUT_SECS` | Per-attempt Njalla deadline, including response body | `10` | No |
+| `WEBHOOK_REQUEST_TIMEOUT_SECS` | Total deadline for a webhook request, including reads, lock wait, and retries | `60` | No |
+| `GET_RECORDS_TIMEOUT_SECS` | Optional shorter total deadline for GET /records. `0` uses the webhook deadline | `0` | No |
+| `NJALLA_MAX_RETRIES` | Maximum retries per transient RPC failure | `3` | No |
+| `NJALLA_RETRY_BASE_MS` | Base delay in milliseconds for exponential backoff, capped at 10 seconds | `500` | No |
+| `RUST_LOG` | Application log level | `info` | No |
 
-Set `GET_RECORDS_TIMEOUT_SECS` below external-dns's
-`--webhook-provider-read-timeout` + `--webhook-provider-write-timeout` (15s by default).
-On expiry, the webhook returns 504; external-dns v0.24 treats this as a soft error and
-retries on the next sync, while a client timeout is fatal. Unset or `0` keeps GET
-/records without a total deadline. This setting does not limit POST /records.
+Set `GET_RECORDS_TIMEOUT_SECS` below the client deadline so the webhook can return
+HTTP 504 before external-dns gives up. The Nix-built image probes `localhost:8888/healthz` by default. Update the deployment's probe if you change
+the listening port or move health routes to a separate listener.
+
+The webhook API trusts its callers. For Kubernetes, prefer a sidecar with the
+webhook bound to loopback and a separate probe port. For a separate Deployment,
+restrict access to the webhook Service to external-dns. Allow enough container
+shutdown time for an in-flight request to reach its deadline.
 
 ### Example .env file
 
 ```env
 NJALLA_API_TOKEN=your-njalla-api-token-here
-WEBHOOK_HOST=0.0.0.0
+WEBHOOK_HOST=all
 WEBHOOK_PORT=8888
 DOMAIN_FILTER=example.com,example.org
 RUST_LOG=info
 DRY_RUN=false
-CACHE_TTL_SECONDS=60
-# Optional: return 504 before external-dns's default 15s client timeout
+# Optional: return 504 before the client deadline
 # GET_RECORDS_TIMEOUT_SECS=10
 NJALLA_MAX_RETRIES=3
 NJALLA_RETRY_BASE_MS=500
@@ -179,6 +181,8 @@ metadata:
   namespace: external-dns
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: njalla-webhook
@@ -187,9 +191,16 @@ spec:
       labels:
         app: njalla-webhook
     spec:
+      terminationGracePeriodSeconds: 65
       containers:
       - name: njalla-webhook
         image: ghcr.io/douglaz/njalla-webhook:latest
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities:
+            drop: ["ALL"]
         ports:
         - name: http
           containerPort: 8888
@@ -201,7 +212,7 @@ spec:
               name: njalla-api-credentials
               key: api-token
         - name: WEBHOOK_HOST
-          value: "0.0.0.0"
+          value: "all"
         - name: WEBHOOK_PORT
           value: "8888"
         - name: DOMAIN_FILTER
@@ -394,7 +405,9 @@ metadata:
 
 | Endpoint | Method | Description | Response |
 |----------|--------|-------------|----------|
-| `/healthz` | GET | Health check | `{"status": "ok"}` |
+| `/` | GET | Negotiate the webhook format and domain filter | Object with an `include` list |
+| `/healthz` | GET | Process liveness | `{"status": "healthy", "version": "..."}` |
+| `/ready` | GET | Check Njalla domain listing | 200 when listing succeeds |
 | `/records` | GET | List DNS records | Array of records |
 | `/records` | POST | Apply changes | `204 No Content` on success |
 | `/adjustendpoints` | POST | Adjust endpoints | Returns input unchanged |
@@ -405,6 +418,11 @@ The webhook implements the [External-DNS Webhook Provider](https://github.com/ku
 
 #### GET /records
 
+The webhook uses `application/external.dns.webhook+json;version=1` for
+negotiation and successful DNS JSON responses. POST requests also accept
+`application/json`. Request bodies are limited to 1 MiB, change batches to 10,000 targets,
+and each Njalla response to 4 MiB.
+
 Query parameters:
 - `zone` - The DNS zone to query
 
@@ -412,13 +430,17 @@ Response:
 ```json
 [
   {
-    "dnsName": "example.com",
-    "targets": ["192.168.1.1"],
-    "recordType": "A",
+    "dnsName": "www.example.com",
+    "targets": ["target.example.com"],
+    "recordType": "CNAME",
     "recordTTL": 300
   }
 ]
 ```
+
+The endpoint returns a 5xx error if any selected zone cannot be read.
+MX targets use `preference name`. SRV targets use `priority weight port name`.
+TXT values are presented individually for compatibility with the TXT registry.
 
 #### POST /records
 
@@ -428,16 +450,16 @@ Request body:
   "create": [
     {
       "dnsName": "new.example.com",
-      "targets": ["192.168.1.2"],
-      "recordType": "A",
+      "targets": ["new-target.example.com"],
+      "recordType": "CNAME",
       "recordTTL": 300
     }
   ],
   "delete": [
     {
       "dnsName": "old.example.com",
-      "targets": ["192.168.1.3"],
-      "recordType": "A"
+      "targets": ["old-target.example.com"],
+      "recordType": "CNAME"
     }
   ],
   "updateOld": [],
@@ -448,6 +470,13 @@ Request body:
 Successful requests return `204 No Content` with an empty response body.
 
 For backward compatibility, the webhook also accepts the older PascalCase keys (`Create`, `UpdateOld`, `UpdateNew`, `Delete`).
+
+The webhook reads every affected zone before writing. It applies additions and
+edits before removals. One webhook replica per set of zones is supported.
+Njalla has no atomic batch operation, so a failed batch can leave successful
+writes in place. Replaying the batch reconciles missing operations. A transition
+between CNAME and another type at the same name requires separate changes.
+Njalla rejects TXT writes containing literal double quotes or empty data.
 
 ## Troubleshooting
 
@@ -464,18 +493,10 @@ kubectl exec -n external-dns deployment/external-dns -- \
 
 #### 2. Authentication Failed
 
-Verify your API token:
-```bash
-# Test the token directly
-curl -X POST https://njal.la/api/1/ \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "method": "list-domains",
-    "params": {"api_token": "your-token"},
-    "id": 1
-  }'
-```
+Grant the token `list-records`, `add-record`, `edit-record`, and `remove-record`
+for the configured zones. Without a filter, the webhook also needs `list-domains`
+to discover zones.
+A request to `/ready` also checks whether the token can list account domains.
 
 #### 3. Domain Not Found
 
@@ -514,7 +535,7 @@ kubectl exec -n external-dns deployment/external-dns -- \
 
 ### Prerequisites
 
-- Rust 1.70+ or Nix with flakes enabled
+- Rust with Cargo or Nix with flakes enabled
 - Njalla account with API access
 - (Optional) Kubernetes cluster for testing
 
@@ -540,11 +561,8 @@ cargo watch -x run
 ### Testing
 
 ```bash
-# Unit tests
-cargo test
-
-# Integration tests (requires API token)
-NJALLA_API_TOKEN=your-token cargo test --all
+# Unit and HTTP integration tests with a local mock
+cargo test --locked --all-targets
 
 # With logging
 RUST_LOG=debug cargo test -- --nocapture
@@ -593,21 +611,6 @@ njalla-webhook/
     └── workflows/
         └── ci.yml       # GitHub Actions
 ```
-
-## Performance
-
-The webhook is designed for high performance:
-
-- **Concurrent Operations**: Async/await with Tokio
-- **Connection Pooling**: Reuses HTTPS connections
-- **Response Caching**: 60-second cache for DNS queries
-- **Minimal Memory**: ~20MB RSS in production
-- **Fast Startup**: < 1 second boot time
-
-Benchmarks (on 2 vCPU, 2GB RAM):
-- GET /records: ~10ms average
-- POST /records (single change): ~200ms average
-- Concurrent requests: 1000+ req/s
 
 ## Security
 

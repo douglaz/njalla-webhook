@@ -1,20 +1,21 @@
-version: '3.8'
-
 services:
   njalla-webhook:
     image: ghcr.io/douglaz/njalla-webhook:latest
     container_name: njalla-webhook
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
     environment:
       # Required: Your Njalla API token
-      NJALLA_API_TOKEN: ${NJALLA_API_TOKEN}
+      NJALLA_API_TOKEN: ${NJALLA_API_TOKEN:?Set NJALLA_API_TOKEN}
 
       # Optional: Comma-separated list of domains to manage
       # Leave empty to manage all domains in your Njalla account
       DOMAIN_FILTER: ${DOMAIN_FILTER:-}
 
       # Webhook server configuration
-      WEBHOOK_HOST: ${WEBHOOK_HOST:-0.0.0.0}
-      WEBHOOK_PORT: ${WEBHOOK_PORT:-8888}
+      WEBHOOK_HOST: all
+      WEBHOOK_PORT: 8888
 
       # Logging level: trace, debug, info, warn, error
       RUST_LOG: ${RUST_LOG:-info}
@@ -22,22 +23,8 @@ services:
       # Dry run mode - set to true to test without making changes
       DRY_RUN: ${DRY_RUN:-false}
 
-      # Cache TTL for DNS records (seconds)
-      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-60}
-
-    ports:
-      # Expose webhook port
-      - "${WEBHOOK_EXTERNAL_PORT:-8888}:8888"
-
     restart: unless-stopped
-
-    # Health check
-    healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8888/healthz"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
+    stop_grace_period: 65s
 
     # Resource limits
     deploy:
