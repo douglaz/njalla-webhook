@@ -1,4 +1,7 @@
-use crate::error::{Error, Result};
+use crate::{
+    dns::valid_hostname,
+    error::{Error, Result},
+};
 use reqwest::{header::HeaderValue, Url};
 use std::{
     env,
@@ -80,28 +83,33 @@ impl Config {
 
         let webhook_host = bind_address(&value("WEBHOOK_HOST", "loopback")?, "WEBHOOK_HOST")?;
         let webhook_port = number("WEBHOOK_PORT", "8888", 1, u16::MAX.into())? as u16;
-        let health_addr = read("HEALTH_PORT")?
+        let health_addr = read("WEBHOOK_HEALTH_PORT")?
             .map(|port| {
                 let port = port
                     .parse::<u16>()
                     .ok()
                     .filter(|port| *port != 0 && *port != webhook_port)
-                    .ok_or(Error::Configuration("HEALTH_PORT"))?;
-                let host = read("HEALTH_HOST")?
-                    .map_or(Ok(webhook_host), |host| bind_address(&host, "HEALTH_HOST"))?;
+                    .ok_or(Error::Configuration("WEBHOOK_HEALTH_PORT"))?;
+                let host = read("WEBHOOK_HEALTH_HOST")?.map_or(Ok(webhook_host), |host| {
+                    bind_address(&host, "WEBHOOK_HEALTH_HOST")
+                })?;
                 Ok(SocketAddr::new(host, port))
             })
             .transpose()?;
-        if health_addr.is_none() && read("HEALTH_HOST")?.is_some() {
-            return Err(Error::Configuration("HEALTH_PORT"));
+        if health_addr.is_none() && read("WEBHOOK_HEALTH_HOST")?.is_some() {
+            return Err(Error::Configuration("WEBHOOK_HEALTH_PORT"));
         }
 
         let domain_filter = read("DOMAIN_FILTER")?
-            .filter(|value| !value.trim().is_empty())
             .map(|value| {
                 let mut domains = Vec::new();
-                for domain in value.split(',').map(str::trim).map(Self::normalize_domain) {
-                    if !valid_dns_name(&domain, false) {
+                for domain in value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|domain| !domain.is_empty())
+                    .map(Self::normalize_domain)
+                {
+                    if !valid_hostname(&domain) {
                         return Err(Error::Configuration("DOMAIN_FILTER"));
                     }
                     if !domains.contains(&domain) {
@@ -114,6 +122,7 @@ impl Config {
 
         let records_timeout = seconds("GET_RECORDS_TIMEOUT_SECS", "0", 0)?;
         let request_timeout = seconds("WEBHOOK_REQUEST_TIMEOUT_SECS", "60", 1)?;
+        let njalla_max_retries = number("NJALLA_MAX_RETRIES", "3", 0, 10)? as u32;
         Ok(Self {
             njalla_api_token,
             njalla_api_url,
@@ -127,12 +136,12 @@ impl Config {
                 .map_err(|_| Error::Configuration("DRY_RUN"))?,
             get_records_timeout: (!records_timeout.is_zero()).then_some(records_timeout),
             request_timeout,
-            njalla_max_retries: number("NJALLA_MAX_RETRIES", "3", 0, 10)? as u32,
+            njalla_max_retries,
             njalla_retry_base: Duration::from_millis(number(
                 "NJALLA_RETRY_BASE_MS",
                 "500",
-                1,
-                10000,
+                u64::from(njalla_max_retries > 0),
+                10_000,
             )?),
         })
     }
@@ -180,22 +189,6 @@ pub(crate) fn parse_api_url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub(crate) fn valid_dns_name(name: &str, owner: bool) -> bool {
-    name.len() <= 253
-        && name.split('.').enumerate().all(|(index, label)| {
-            if owner && index == 0 && label == "*" {
-                return true;
-            }
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || byte == b'-' || owner && byte == b'_'
-                })
-        })
-}
-
 #[cfg(test)]
 pub(crate) fn test_config(url: &str, filter: Option<Vec<&str>>) -> Config {
     Config::parse(|key| {
@@ -233,16 +226,17 @@ mod tests {
             ("WEBHOOK_HOST", "fixture-secret"),
             ("WEBHOOK_PORT", "0"),
             ("WEBHOOK_PORT", "65536"),
-            ("HEALTH_PORT", "8888"),
-            ("HEALTH_PORT", "0"),
+            ("WEBHOOK_HEALTH_PORT", "8888"),
+            ("WEBHOOK_HEALTH_PORT", "0"),
             ("NJALLA_CONNECT_TIMEOUT_SECS", "11"),
             ("NJALLA_REQUEST_TIMEOUT_SECS", "0"),
             ("WEBHOOK_REQUEST_TIMEOUT_SECS", "99999"),
             ("GET_RECORDS_TIMEOUT_SECS", "fixture-secret"),
-            ("NJALLA_MAX_RETRIES", "4294967295"),
+            ("NJALLA_MAX_RETRIES", "11"),
+            ("NJALLA_RETRY_BASE_MS", "10001"),
             ("NJALLA_RETRY_BASE_MS", "0"),
             ("DRY_RUN", "fixture-secret"),
-            ("DOMAIN_FILTER", "example.test,,other.test"),
+            ("DOMAIN_FILTER", "example.test,invalid..test"),
         ];
         for (field, value) in fixtures {
             let error = Config::parse(|key| {
@@ -258,6 +252,36 @@ mod tests {
             assert!(error.to_string().contains(field));
             assert!(!format!("{error:?} {error}").contains("fixture-secret"));
         }
+    }
+
+    #[test]
+    fn optional_allowlist_preserves_an_explicitly_empty_value() {
+        for (value, expected) in [
+            (None, None),
+            (Some(""), Some(vec![])),
+            (Some(" , , "), Some(vec![])),
+            (Some("  "), Some(vec![])),
+            (Some("example.test,"), Some(vec!["example.test".to_owned()])),
+        ] {
+            let config = test_config("https://example.test/api", value.map(|value| vec![value]));
+            assert_eq!(config.domain_filter, expected);
+        }
+    }
+
+    #[test]
+    fn zero_retries_allow_zero_delay_and_service_links_do_not_set_probe_ports() {
+        let config = Config::parse(|key| {
+            Ok(match key {
+                "NJALLA_API_TOKEN" => Some("fixture-secret".into()),
+                "NJALLA_MAX_RETRIES" | "NJALLA_RETRY_BASE_MS" => Some("0".into()),
+                "HEALTH_PORT" => Some("tcp://health:8080".into()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(config.njalla_max_retries, 0);
+        assert!(config.njalla_retry_base.is_zero());
+        assert!(config.health_addr.is_none());
     }
 
     #[test]

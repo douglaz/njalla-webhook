@@ -16,6 +16,7 @@ use std::{sync::Arc, time::Duration};
 use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
 
 pub const WEBHOOK_MEDIA_TYPE: &str = "application/external.dns.webhook+json;version=1";
+const JSON_MEDIA_TYPE: &str = "application/json";
 const BODY_LIMIT: usize = 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 8;
 
@@ -97,10 +98,11 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn negotiate(State(handler): State<Arc<WebhookHandler>>, headers: HeaderMap) -> Response {
-    if !accepts_webhook(&headers) {
+    let Some(media) = response_media(&headers, false) else {
         return error_response(StatusCode::NOT_ACCEPTABLE);
-    }
-    webhook_json(
+    };
+    negotiated_json(
+        media,
         serde_json::json!({ "include": handler.config.domain_filter.as_deref().unwrap_or_default() }),
     )
 }
@@ -110,11 +112,14 @@ async fn records(
     headers: HeaderMap,
     query: std::result::Result<Query<GetRecordsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response> {
-    if !accepts_webhook(&headers) {
+    let Some(media) = response_media(&headers, true) else {
         return Ok(error_response(StatusCode::NOT_ACCEPTABLE));
-    }
+    };
     let Query(query) = query.map_err(|_| Error::InvalidRequest)?;
-    handler.get_records(query).await.map(webhook_json)
+    handler
+        .get_records(query)
+        .await
+        .map(|records| negotiated_json(media, records))
 }
 
 async fn apply(State(handler): State<Arc<WebhookHandler>>, request: Request) -> Response {
@@ -129,12 +134,12 @@ async fn apply(State(handler): State<Arc<WebhookHandler>>, request: Request) -> 
 }
 
 async fn adjust(request: Request) -> Response {
-    if !accepts_webhook(request.headers()) {
+    let Some(media) = response_media(request.headers(), true) else {
         return error_response(StatusCode::NOT_ACCEPTABLE);
-    }
+    };
     // Go encodes a nil endpoint slice as null.
     match read_json::<Option<Vec<Endpoint>>>(request).await {
-        Ok(endpoints) => webhook_json(endpoints.unwrap_or_default()),
+        Ok(endpoints) => negotiated_json(media, endpoints.unwrap_or_default()),
         Err(status) => error_response(status),
     }
 }
@@ -152,7 +157,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     };
     if media.next().is_some()
-        || !(content_type.essence_str() == "application/json" || is_webhook_v1(&content_type))
+        || !(content_type.essence_str() == JSON_MEDIA_TYPE || is_webhook_v1(&content_type))
     {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
@@ -162,8 +167,12 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         .map_err(|rejection| rejection.status())
 }
 
-fn webhook_json<T: serde::Serialize>(value: T) -> Response {
-    ([(header::CONTENT_TYPE, WEBHOOK_MEDIA_TYPE)], Json(value)).into_response()
+fn negotiated_json<T: serde::Serialize>(media: &'static str, value: T) -> Response {
+    (
+        [(header::CONTENT_TYPE, media), (header::VARY, "Accept")],
+        Json(value),
+    )
+        .into_response()
 }
 
 fn is_webhook_v1(media: &mime::Mime) -> bool {
@@ -173,37 +182,58 @@ fn is_webhook_v1(media: &mime::Mime) -> bool {
             .is_some_and(|version| version == "1")
 }
 
-fn accepts_webhook(headers: &HeaderMap) -> bool {
-    let media = headers.get_all(header::ACCEPT);
-    if media.iter().next().is_none() {
-        return true;
+fn response_media(headers: &HeaderMap, plain_json: bool) -> Option<&'static str> {
+    let accept = headers.get_all(header::ACCEPT);
+    if accept.iter().next().is_none() {
+        return Some(WEBHOOK_MEDIA_TYPE);
     }
     // A specific range takes precedence over a wildcard, including q=0.
-    media
+    let mut webhook = None;
+    let mut json = None;
+    let ranges = accept
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .filter_map(|value| value.trim().parse::<mime::Mime>().ok())
-        .filter_map(|value| {
-            let specificity = match value.essence_str() {
-                "*/*" => 0,
-                "application/*" => 1,
-                _ if is_webhook_v1(&value) => 3,
-                "application/external.dns.webhook+json" if value.get_param("version").is_none() => {
-                    2
+        .filter_map(|value| value.trim().parse::<mime::Mime>().ok());
+    for range in ranges {
+        let quality = match range.get_param("q") {
+            Some(q) => {
+                let Ok(q) = q.as_str().parse::<f32>() else {
+                    continue;
+                };
+                if !(0.0..=1.0).contains(&q) {
+                    continue;
                 }
-                _ => return None,
-            };
-            let quality = match value.get_param("q") {
-                Some(q) => q
-                    .as_str()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|q| (0.0..=1.0).contains(q))?,
-                None => 1.0,
-            };
-            Some((specificity, quality))
-        })
-        .max_by(|left, right| left.0.cmp(&right.0).then(left.1.total_cmp(&right.1)))
-        .is_some_and(|(_, quality)| quality > 0.0)
+                q
+            }
+            None => 1.0,
+        };
+        let (v1_specificity, json_specificity) = match range.essence_str() {
+            "*/*" => (Some(0), Some(0)),
+            "application/*" => (Some(1), Some(1)),
+            _ if is_webhook_v1(&range) => (Some(3), None),
+            "application/external.dns.webhook+json" if range.get_param("version").is_none() => {
+                (Some(2), None)
+            }
+            JSON_MEDIA_TYPE => (None, Some(2)),
+            _ => continue,
+        };
+        let v1_score = v1_specificity.map(|specificity| (specificity, quality));
+        let json_score = json_specificity.map(|specificity| (specificity, quality));
+        if v1_score > webhook {
+            webhook = v1_score;
+        }
+        if json_score > json {
+            json = json_score;
+        }
+    }
+    let quality = |score: Option<(u8, f32)>| score.map_or(0.0, |(_, quality)| quality);
+    let v1_quality = quality(webhook);
+    if plain_json && quality(json) > v1_quality {
+        Some(JSON_MEDIA_TYPE)
+    } else if v1_quality > 0.0 {
+        Some(WEBHOOK_MEDIA_TYPE)
+    } else {
+        None
+    }
 }

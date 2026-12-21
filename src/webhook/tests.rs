@@ -256,6 +256,50 @@ async fn negotiation_and_webhook_response_types_match_external_dns() {
 }
 
 #[tokio::test]
+async fn records_and_adjust_negotiate_plain_json() {
+    let server = MockServer::start().await;
+    stateful(&server, Zone::default()).await;
+    let app = app(&server, Some(vec!["example.test"]));
+    for (accept, expected_type) in [
+        ("application/json", "application/json"),
+        (
+            "application/json;q=0.8, application/external.dns.webhook+json;version=1;q=0.5",
+            "application/json",
+        ),
+        ("application/json;q=0, */*", WEBHOOK_MEDIA_TYPE),
+    ] {
+        for (method, path) in [("GET", "/records"), ("POST", "/adjustendpoints")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("accept", accept)
+                        .header("content-type", "application/json")
+                        .body(Body::from("[]"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], expected_type);
+            assert_eq!(json_body(response).await, json!([]));
+        }
+    }
+    let response = app
+        .oneshot(
+            Request::get("/")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+}
+
+#[tokio::test]
 async fn http_rejections_are_bounded_and_hide_payload_details() {
     let server = MockServer::start().await;
     let app = app(&server, Some(vec!["example.test"]));
@@ -685,17 +729,121 @@ async fn cname_replacements_and_ttl_changes_edit_the_matching_id() {
 }
 
 #[tokio::test]
-async fn dry_run_validates_without_calling_mutation_methods() {
+async fn dry_run_plans_like_live_apply_without_mutating() {
     let server = MockServer::start().await;
-    let mut config = test_config(&server.uri(), Some(vec!["example.test"]));
-    config.dry_run = true;
-    let app = create_routes(Client::from_config(&config).unwrap(), config);
-    let body = json!({"Delete": [endpoint("example.test", "A", &[address(1)])]});
-    assert_eq!(
-        request(app, "POST", "/records", Some(body)).await.status(),
-        StatusCode::NO_CONTENT
-    );
-    assert!(server.received_requests().await.unwrap().is_empty());
+    let zone = stateful(
+        &server,
+        Zone {
+            records: vec![record("old", "www", "A", &address(1))],
+            ..Zone::default()
+        },
+    )
+    .await;
+    let cname = endpoint("www.example.test", "CNAME", &["target.example.test".into()]);
+    let conflict = json!({"create": [cname]});
+    let wrong_zone = json!({"create": [endpoint("elsewhere.test", "A", &[address(1)])]});
+    for dry_run in [false, true] {
+        let mut config = test_config(&server.uri(), Some(vec!["example.test"]));
+        config.dry_run = dry_run;
+        let app = create_routes(Client::from_config(&config).unwrap(), config);
+        for (body, status) in [
+            (&conflict, StatusCode::BAD_REQUEST),
+            (&wrong_zone, StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                request(app.clone(), "POST", "/records", Some(body.clone()))
+                    .await
+                    .status(),
+                status
+            );
+        }
+        if dry_run {
+            let replacement = json!({
+                "create": [cname],
+                "delete": [endpoint("www.example.test", "A", &[address(1)])]
+            });
+            assert_eq!(
+                request(app, "POST", "/records", Some(replacement))
+                    .await
+                    .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+    }
+    assert_eq!(zone.lock().unwrap().methods, ["list-records"; 3]);
+}
+
+#[tokio::test]
+async fn explicit_cname_address_transitions_remove_only_blockers_before_adding() {
+    let server = MockServer::start().await;
+    let zone = stateful(
+        &server,
+        Zone {
+            records: vec![
+                record("old", "www", "CNAME", "old.example.test"),
+                record("unrelated", "other", "A", &address(1)),
+            ],
+            ..Zone::default()
+        },
+    )
+    .await;
+    let app = app(&server, Some(vec!["example.test"]));
+    let old = endpoint("www.example.test", "CNAME", &["old.example.test".into()]);
+    let a = endpoint("www.example.test", "A", &[address(2)]);
+    let aaaa = endpoint("www.example.test", "AAAA", &["2001:db8::1".into()]);
+    let new = endpoint("www.example.test", "CNAME", &["new.example.test".into()]);
+    let reverse = json!({"delete": [a, aaaa], "create": [new]});
+    for (body, reject_add, expected_status, methods) in [
+        (
+            json!({"delete": [old], "create": [endpoint("www.example.test", "A", &["invalid".into()])]}),
+            false,
+            400,
+            vec![],
+        ),
+        (
+            json!({"delete": [old], "create": [a, aaaa]}),
+            false,
+            204,
+            vec!["list-records", "remove-record", "add-record", "add-record"],
+        ),
+        (
+            json!({"delete": [a], "create": [new]}),
+            false,
+            400,
+            vec!["list-records"],
+        ),
+        (
+            reverse.clone(),
+            true,
+            502,
+            vec![
+                "list-records",
+                "remove-record",
+                "remove-record",
+                "add-record",
+            ],
+        ),
+        (
+            reverse.clone(),
+            false,
+            204,
+            vec!["list-records", "add-record"],
+        ),
+        (reverse, false, 204, vec!["list-records"]),
+    ] {
+        zone.lock().unwrap().fail_add = reject_add.then_some(AddFailure::Reject);
+        assert_eq!(
+            request(app.clone(), "POST", "/records", Some(body))
+                .await
+                .status(),
+            expected_status
+        );
+        assert_eq!(std::mem::take(&mut zone.lock().unwrap().methods), methods);
+    }
+    let zone = zone.lock().unwrap();
+    assert_eq!(zone.records.len(), 2);
+    assert_eq!(zone.records[0]["id"], "unrelated");
+    assert_eq!(zone.records[1]["content"], "new.example.test");
 }
 
 #[tokio::test]
@@ -842,4 +990,182 @@ async fn batch_target_limit_is_checked_before_lookup() {
     let response = request(app, "POST", "/records", Some(json!({"delete": [record]}))).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn explicitly_empty_allowlist_returns_no_inventory_and_denies_writes() {
+    let server = MockServer::start().await;
+    let app = app(&server, Some(vec![]));
+    let response = request(app.clone(), "GET", "/records", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!([]));
+    let body = json!({"create": [endpoint("example.test", "A", &[address(1)])]});
+    assert_eq!(
+        request(app.clone(), "POST", "/records", Some(body))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(app, "GET", "/records?zone=example.test", None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dns_targets_round_trip_underscored_cname_and_null_mx() {
+    let server = MockServer::start().await;
+    let cname_target = "_acme-challenge.validation.example.test";
+    let zone = stateful(
+        &server,
+        Zone {
+            records: vec![record(
+                "validation",
+                "www",
+                "CNAME",
+                &format!("{cname_target}."),
+            )],
+            ..Zone::default()
+        },
+    )
+    .await;
+    let app = app(&server, Some(vec!["example.test"]));
+    let body = json!({"create": [
+        endpoint("new.example.test", "CNAME", &[format!("{cname_target}.")]),
+        endpoint("mail.example.test", "MX", &["0 .".into()])
+    ]});
+    assert_eq!(
+        request(app.clone(), "POST", "/records", Some(body))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let response = request(app, "GET", "/records", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let records = json_body(response).await;
+    assert_eq!(records[0]["targets"], json!(["0 ."]));
+    assert_eq!(records[1]["targets"], json!([cname_target]));
+    assert_eq!(records[2]["targets"], json!([cname_target]));
+    assert_eq!(zone.lock().unwrap().records.len(), 3);
+}
+
+#[tokio::test]
+async fn explicit_ttl_mismatches_stop_apply_before_unrelated_deletes() {
+    for (write_method, ambiguous, result_ttl) in [
+        ("add-record", false, Some(300)),
+        ("add-record", false, None),
+        ("edit-record", false, Some(300)),
+        ("add-record", true, Some(300)),
+    ] {
+        let server = MockServer::start().await;
+        let mut previous = vec![record("obsolete", "old", "A", &address(1))];
+        if write_method == "edit-record" {
+            previous.push(record("edit", "www", "A", &address(2)));
+        }
+        let mut actual = record("added", "www", "A", &address(2));
+        if write_method == "edit-record" {
+            actual["id"] = json!("edit");
+        }
+        actual["ttl"] = json!(result_ttl);
+        let attempted = std::sync::atomic::AtomicBool::new(false);
+        mock(&server, move |request| {
+            use std::sync::atomic::Ordering::Relaxed;
+            match request["method"].as_str().unwrap() {
+                "list-records" if attempted.load(Relaxed) => {
+                    reply(&request, json!({"records": [actual]}))
+                }
+                "list-records" => reply(&request, json!({"records": previous})),
+                method if method == write_method => {
+                    assert_eq!(request["params"]["ttl"], 900);
+                    attempted.store(true, Relaxed);
+                    if ambiguous {
+                        ResponseTemplate::new(503)
+                    } else {
+                        reply(&request, actual.clone())
+                    }
+                }
+                _ => panic!("unexpected mutation"),
+            }
+        })
+        .await;
+
+        let app = app(&server, Some(vec!["example.test"]));
+        let mut desired = endpoint("www.example.test", "A", &[address(2)]);
+        desired["recordTTL"] = json!(900);
+        let body = json!({
+            "create": [desired],
+            "delete": [endpoint("old.example.test", "A", &[address(1)])]
+        });
+        assert_eq!(
+            request(app, "POST", "/records", Some(body)).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        let requests = server.received_requests().await.unwrap();
+        let methods: Vec<Value> = requests
+            .iter()
+            .map(|rpc| rpc.body_json::<Value>().unwrap()["method"].clone())
+            .collect();
+        let mut expected = vec!["list-records", write_method];
+        if ambiguous {
+            expected.push("list-records");
+        }
+        assert_eq!(methods, expected);
+    }
+}
+
+#[tokio::test]
+async fn overlapping_zone_inventory_exposes_only_records_apply_can_route_back() {
+    let server = MockServer::start().await;
+    mock(&server, |request| {
+        let domain = request["params"]["domain"].as_str().unwrap();
+        match request["method"].as_str().unwrap() {
+            "list-records" if domain == "example.test" => reply(
+                &request,
+                json!({"records": [
+                    record("parent", "keep", "A", &address(1)),
+                    record("shadowed-a", "www.sub", "A", &address(3)),
+                    record("shadowed-txt", "_registry.a-sub", "TXT", "registry")
+                ]}),
+            ),
+            "list-records" if domain == "sub.example.test" => reply(
+                &request,
+                json!({"records": [
+                    record("child-a", "www", "A", &address(3)),
+                    record("child-txt", "_registry.a-sub.example.test", "TXT", "registry")
+                ]}),
+            ),
+            "remove-record" => {
+                let id = request["params"]["id"].as_str().unwrap();
+                assert!(matches!(
+                    (domain, id),
+                    ("example.test", "parent") | ("sub.example.test", "child-a" | "child-txt")
+                ));
+                reply(&request, json!({"status": "removed"}))
+            }
+            _ => panic!("unexpected RPC"),
+        }
+    })
+    .await;
+    let app = app(&server, Some(vec!["example.test", "sub.example.test"]));
+    let response = request(app.clone(), "GET", "/records?zone=example.test", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let parent = json_body(response).await;
+    assert_eq!(parent.as_array().unwrap().len(), 1);
+    assert_eq!(parent[0]["dnsName"], "keep.example.test");
+
+    let response = request(app.clone(), "GET", "/records", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let inventory = json_body(response).await;
+    assert_eq!(inventory.as_array().unwrap().len(), 3);
+    assert_eq!(
+        request(app, "POST", "/records", Some(json!({"delete": inventory})))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 8);
 }

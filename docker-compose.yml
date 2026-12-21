@@ -10,18 +10,22 @@ services:
       NJALLA_API_TOKEN: ${NJALLA_API_TOKEN:?Set NJALLA_API_TOKEN}
 
       # Optional: Comma-separated list of domains to manage
-      # Leave empty to manage all domains in your Njalla account
-      DOMAIN_FILTER: ${DOMAIN_FILTER:-}
+      # Set in the environment or .env to opt in. Unset manages all account zones.
+      # An explicitly empty value denies all zones.
+      DOMAIN_FILTER:
 
       # Webhook server configuration
-      WEBHOOK_HOST: all
-      WEBHOOK_PORT: 8888
+      WEBHOOK_HOST: ${WEBHOOK_HOST:-all}
+      WEBHOOK_PORT: ${WEBHOOK_PORT:-8888}
 
       # Logging level: trace, debug, info, warn, error
       RUST_LOG: ${RUST_LOG:-info}
 
       # Dry run mode - set to true to test without making changes
       DRY_RUN: ${DRY_RUN:-false}
+
+    ports:
+      - "127.0.0.1:${WEBHOOK_EXTERNAL_PORT:-8888}:${WEBHOOK_PORT:-8888}"
 
     restart: unless-stopped
     stop_grace_period: 65s
@@ -52,7 +56,7 @@ services:
   #     - --source=service
   #     - --source=ingress
   #     - --provider=webhook
-  #     - --webhook-provider-url=http://njalla-webhook:8888
+  #     - --webhook-provider-url=http://njalla-webhook:${WEBHOOK_PORT:-8888}
   #     - --domain-filter=${DOMAIN_FILTER:-}
   #     - --registry=txt
   #     - --txt-owner-id=external-dns

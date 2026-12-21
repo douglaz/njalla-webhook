@@ -74,18 +74,16 @@ docker logs njalla-webhook
 
 ### Using Docker Compose
 
-```yaml
-services:
-  njalla-webhook:
-    image: ghcr.io/douglaz/njalla-webhook:latest
-    environment:
-      NJALLA_API_TOKEN: ${NJALLA_API_TOKEN}
-      DOMAIN_FILTER: example.com,example.org
-      WEBHOOK_HOST: all
-      WEBHOOK_PORT: 8888
-      RUST_LOG: info
-    restart: unless-stopped
-```
+With `docker-compose.yml`, set `NJALLA_API_TOKEN` in your environment or Compose
+`.env` file before running `docker compose up -d`. To opt into a zone allowlist,
+set `DOMAIN_FILTER=example.com,example.org` in the same place. Leave the variable
+unset to manage all account zones. An explicit empty value denies all zones.
+
+Compose binds the webhook to all container interfaces by default and publishes
+it on host loopback. Use `WEBHOOK_HOST` and `WEBHOOK_PORT` to override the
+container listener and `WEBHOOK_EXTERNAL_PORT` to change the published host port.
+For the published port to work, the container listener must be reachable on
+its container network interface.
 
 ### From Source
 
@@ -112,18 +110,23 @@ nix build
 | `NJALLA_API_TOKEN` | Your Njalla API token from njal.la/settings/api/ | - | ✅ Yes |
 | `WEBHOOK_HOST` | Bind address, `loopback`, or `all` | `loopback` (`all` in the images) | No |
 | `WEBHOOK_PORT` | Webhook port | `8888` | No |
-| `HEALTH_PORT` | Optional separate port for `/healthz` and `/ready` | Webhook port | No |
-| `HEALTH_HOST` | Bind address for a separate health listener | Same as `WEBHOOK_HOST` | No |
+| `WEBHOOK_HEALTH_PORT` | Optional separate port for `/healthz` and `/ready` | Webhook port | No |
+| `WEBHOOK_HEALTH_HOST` | Bind address for a separate health listener | Same as `WEBHOOK_HOST` | No |
 | `DOMAIN_FILTER` | Comma-separated list of exact Njalla zones to manage | All account zones | No |
-| `DRY_RUN` | Validate the batch without writing records | `false` | No |
+| `DRY_RUN` | Read affected zones and plan the full batch without writing records | `false` | No |
 | `NJALLA_API_URL` | Njalla JSON-RPC URL. Plain HTTP is allowed for loopback mocks | `https://njal.la/api/1/` | No |
 | `NJALLA_CONNECT_TIMEOUT_SECS` | Timeout to connect to Njalla | `3` | No |
 | `NJALLA_REQUEST_TIMEOUT_SECS` | Per-attempt Njalla deadline, including response body | `10` | No |
 | `WEBHOOK_REQUEST_TIMEOUT_SECS` | Total deadline for a webhook request, including reads, lock wait, and retries | `60` | No |
 | `GET_RECORDS_TIMEOUT_SECS` | Optional shorter total deadline for GET /records. `0` uses the webhook deadline | `0` | No |
-| `NJALLA_MAX_RETRIES` | Maximum retries per transient RPC failure | `3` | No |
-| `NJALLA_RETRY_BASE_MS` | Base delay in milliseconds for exponential backoff, capped at 10 seconds | `500` | No |
+| `NJALLA_MAX_RETRIES` | Retries per transient RPC failure, 0 to 10 after the initial attempt | `3` | No |
+| `NJALLA_RETRY_BASE_MS` | Exponential backoff base, 1 to 10,000 ms (0 also allowed when retries are disabled). Each delay is capped at 10 seconds | `500` | No |
 | `RUST_LOG` | Application log level | `info` | No |
+
+The domain filter ignores blank comma-separated entries. An omitted filter uses
+all account zones. A filter with only blank entries returns an empty inventory
+and denies writes. The Njalla client uses `HTTPS_PROXY` and `NO_PROXY` for HTTPS
+egress.
 
 Set `GET_RECORDS_TIMEOUT_SECS` below the client deadline so the webhook can return
 HTTP 504 before external-dns gives up. The Nix-built image probes `localhost:8888/healthz` by default. Update the deployment's probe if you change
@@ -416,15 +419,23 @@ metadata:
 
 The webhook implements the [External-DNS Webhook Provider](https://github.com/kubernetes-sigs/external-dns/blob/master/docs/tutorials/webhook-provider.md) specification.
 
+`GET /` negotiates `application/external.dns.webhook+json;version=1` and returns
+the v1 `include` array. Custom clients should request v1 or omit `Accept` on this
+route. A request that accepts only `application/json` receives 406 on `GET /`.
+
+`GET /records` and `POST /adjustendpoints` support both the v1 media type and
+`application/json` in `Accept` and return the selected type. Both JSON POST
+routes accept either type in `Content-Type`. Request bodies are limited to 1 MiB,
+change batches to 10,000 targets, and each Njalla response to 4 MiB.
+
 #### GET /records
 
-The webhook uses `application/external.dns.webhook+json;version=1` for
-negotiation and successful DNS JSON responses. POST requests also accept
-`application/json`. Request bodies are limited to 1 MiB, change batches to 10,000 targets,
-and each Njalla response to 4 MiB.
-
 Query parameters:
-- `zone` - The DNS zone to query
+- `zone` - Select a single managed DNS zone
+
+Inventory and changes use the most specific matching managed zone, including
+affixed apex TXT registry names. Records stored in a parent zone are omitted
+when their names route to a managed child zone, including in a single-zone query.
 
 Response:
 ```json
@@ -439,7 +450,8 @@ Response:
 ```
 
 The endpoint returns a 5xx error if any selected zone cannot be read.
-MX targets use `preference name`. SRV targets use `priority weight port name`.
+CNAME targets may contain underscores. MX targets use `preference name`,
+including `0 .` for a null MX. SRV targets use `priority weight port name`.
 TXT values are presented individually for compatibility with the TXT registry.
 
 #### POST /records
@@ -471,11 +483,23 @@ Successful requests return `204 No Content` with an empty response body.
 
 For backward compatibility, the webhook also accepts the older PascalCase keys (`Create`, `UpdateOld`, `UpdateNew`, `Delete`).
 
-The webhook reads every affected zone before writing. It applies additions and
-edits before removals. One webhook replica per set of zones is supported.
-Njalla has no atomic batch operation, so a failed batch can leave successful
-writes in place. Replaying the batch reconciles missing operations. A transition
-between CNAME and another type at the same name requires separate changes.
+The webhook reads every affected zone and validates the full batch before
+writing. Dry-run performs the same reads and validation. One webhook replica per
+set of zones is supported.
+
+Additions and edits normally precede removals. To switch between a CNAME and
+A/AAAA records at the same owner, put the new records in `create` and all
+conflicting old records in `delete`. The webhook rejects an incomplete
+transition. It removes the explicitly deleted blockers immediately before
+creating the replacement.
+
+Njalla has no atomic batch operation. If a replacement fails after removing a
+blocker, the owner can be temporarily missing records. Replaying the batch
+reconciles missing operations. When a positive `recordTTL` is supplied, the
+webhook requires the mutation result or ambiguous-add lookup to confirm the
+exact TTL. A missing or different TTL returns 502, including when Njalla
+normalizes a requested value.
+
 Njalla rejects TXT writes containing literal double quotes or empty data.
 
 ## Troubleshooting
@@ -524,7 +548,7 @@ kubectl logs -n external-dns deployment/external-dns -f
 
 # List current records via webhook
 kubectl exec -n external-dns deployment/njalla-webhook -- \
-  curl http://localhost:8888/records?zone=example.com
+  wget -qO- "http://localhost:8888/records?zone=example.com"
 
 # Check connectivity
 kubectl exec -n external-dns deployment/external-dns -- \
@@ -563,6 +587,9 @@ cargo watch -x run
 ```bash
 # Unit and HTTP integration tests with a local mock
 cargo test --locked --all-targets
+
+# Check configuration with Docker Compose and Python 3
+python3 tests/compose.py
 
 # With logging
 RUST_LOG=debug cargo test -- --nocapture

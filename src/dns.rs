@@ -1,8 +1,29 @@
 use crate::{
-    config::{valid_dns_name, Config},
+    config::Config,
     njalla::{AddRecordRequest, DnsRecord},
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+pub(crate) fn valid_hostname(name: &str) -> bool {
+    valid_name(name, false)
+}
+
+pub(crate) fn valid_owner(name: &str) -> bool {
+    name == "*" || name.len() <= 253 && valid_name(name.strip_prefix("*.").unwrap_or(name), true)
+}
+
+fn valid_name(name: &str, allow_underscore: bool) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'-' || allow_underscore && byte == b'_'
+                })
+        })
+}
 
 pub(crate) fn relative_name<'a>(name: &'a str, zone: &str) -> Option<&'a str> {
     if name == zone {
@@ -40,7 +61,7 @@ pub(crate) fn stored_name(name: &str, zone: &str, kind: &str) -> Option<String> 
     if !rooted && matches!(name.as_str(), "" | "@") {
         return Some(String::new());
     }
-    if !valid_dns_name(&name, true) {
+    if !valid_owner(&name) {
         return None;
     }
     if kind == "TXT" && affixed_apex(&name, zone) {
@@ -122,10 +143,10 @@ pub(crate) fn canonical_target(kind: &str, value: &str) -> Option<String> {
             .map(|value| value.to_string()),
         "CNAME" | "MX" | "SRV" => {
             let name = Config::normalize_domain(value);
-            if kind == "SRV" && value == "." {
+            if matches!(kind, "MX" | "SRV") && value == "." {
                 Some(value.to_owned())
             } else {
-                valid_dns_name(&name, false).then_some(name)
+                valid_name(&name, kind == "CNAME").then_some(name)
             }
         }
         "TXT" if value.starts_with('"') => unquote_txt(value),

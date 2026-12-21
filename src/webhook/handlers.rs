@@ -1,7 +1,9 @@
 use super::{changes, types::*};
 use crate::{
-    config::{valid_dns_name, Config},
-    dns::{affixed_apex, managed, quote_txt, record_key, relative_name},
+    config::Config,
+    dns::{
+        affixed_apex, managed, quote_txt, record_key, relative_name, stored_name, valid_hostname,
+    },
     error::{Error, Result},
     njalla::Client,
 };
@@ -39,30 +41,26 @@ impl WebhookHandler {
 
     async fn fetch_records(&self, zone: Option<String>) -> Result<Vec<Endpoint>> {
         let _guard = self.reconciliation.lock().await;
-        let single_zone = zone.is_some();
-        let zones = match zone {
-            Some(zone) => {
+        let zone = zone
+            .map(|zone| {
                 let zone = Config::normalize_domain(&zone);
-                if !valid_dns_name(&zone, false) {
-                    return Err(Error::InvalidRequest);
-                }
-                if self
-                    .config
-                    .domain_filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter.contains(&zone))
-                {
-                    return Err(Error::DomainNotAllowed);
-                }
-                vec![zone]
-            }
-            None => self.zones().await?,
+                valid_hostname(&zone)
+                    .then_some(zone)
+                    .ok_or(Error::InvalidRequest)
+            })
+            .transpose()?;
+        let managed_zones = self.zones().await?;
+        let single_zone = zone.is_some();
+        let zones = match &zone {
+            Some(zone) if managed_zones.contains(zone) => std::slice::from_ref(zone),
+            Some(_) => return Err(Error::DomainNotAllowed),
+            None => &managed_zones,
         };
 
         let mut bytes = 0;
         let mut endpoints = Vec::new();
         for zone in zones {
-            let records = self.client.list_records(&zone).await.map_err(|error| {
+            let records = self.client.list_records(zone).await.map_err(|error| {
                 if single_zone {
                     error
                 } else {
@@ -76,14 +74,19 @@ impl WebhookHandler {
                 if !managed(&kind) {
                     continue;
                 }
-                let key = record_key(&record, &zone).ok_or(Error::UpstreamResponse)?;
-                let name = if key.name.is_empty() {
+                let relative =
+                    stored_name(&record.name, zone, &kind).ok_or(Error::UpstreamResponse)?;
+                let name = if relative.is_empty() {
                     zone.clone()
-                } else if kind == "TXT" && affixed_apex(&key.name, &zone) {
-                    key.name
+                } else if kind == "TXT" && affixed_apex(&relative, zone) {
+                    relative
                 } else {
-                    format!("{}.{}", key.name, zone)
+                    format!("{relative}.{zone}")
                 };
+                if select_zone(&name, &kind, &managed_zones) != Some(zone) {
+                    continue;
+                }
+                let key = record_key(&record, zone).ok_or(Error::UpstreamResponse)?;
                 let target = match (key.priority, key.weight, key.port) {
                     (Some(priority), Some(weight), Some(port)) => {
                         format!("{priority} {weight} {port} {}", key.content)
@@ -127,12 +130,12 @@ impl WebhookHandler {
         let batch = changes::Batch::new(changes)?;
         let _guard = self.reconciliation.lock().await;
         let zones = self.zones().await?;
-        let batch = batch.resolve(&zones)?;
+        let plan = batch.resolve(&zones)?.plan(&self.client).await?;
         if self.config.dry_run {
             tracing::info!("Validated DNS change batch in dry-run mode");
             return Ok(());
         }
-        batch.apply(&self.client).await
+        plan.execute(&self.client).await
     }
 
     async fn zones(&self) -> Result<Vec<String>> {

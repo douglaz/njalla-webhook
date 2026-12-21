@@ -1,7 +1,7 @@
 use super::types::*;
 use crate::{
-    config::{parse_api_url, valid_dns_name, ApiToken, Config},
-    dns::{record_key, RecordKey},
+    config::{parse_api_url, ApiToken, Config},
+    dns::{record_key, valid_hostname, RecordKey},
     error::{Error, Result},
 };
 use reqwest::{header, Client as HttpClient, StatusCode, Url};
@@ -90,8 +90,14 @@ impl Client {
             .connect_timeout(connect)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
+            .retry(reqwest::retry::never());
+        #[cfg(test)]
+        let http_client = if api_url.scheme() == "http" {
+            http_client.no_proxy()
+        } else {
+            http_client
+        };
+        let http_client = http_client
             .build()
             .map_err(|_| Error::Configuration("Njalla HTTP client"))?;
         Ok(Self {
@@ -189,7 +195,7 @@ impl Client {
             .await?;
         for domain in &mut result.domains {
             domain.name = Config::normalize_domain(&domain.name);
-            if !valid_dns_name(&domain.name, false) {
+            if !valid_hostname(&domain.name) {
                 return Err(Error::UpstreamResponse);
             }
         }
@@ -217,7 +223,16 @@ impl Client {
         Ok(result.records)
     }
 
-    pub async fn add_record(&self, mut request: AddRecordRequest) -> Result<DnsRecord> {
+    pub async fn add_record(&self, request: AddRecordRequest) -> Result<DnsRecord> {
+        let ttl = Some(request.ttl);
+        self.add_record_with_ttl(request, ttl).await
+    }
+
+    pub(crate) async fn add_record_with_ttl(
+        &self,
+        mut request: AddRecordRequest,
+        expected_ttl: Option<u32>,
+    ) -> Result<DnsRecord> {
         if request.name.is_empty() {
             request.name = "@".to_owned();
         }
@@ -227,14 +242,22 @@ impl Client {
         let mut retry = 0;
         loop {
             match self.attempt_call_api::<DnsRecord>(&rpc).await {
-                Ok(record) => return verify_write(record, &request.domain, &expected, None),
+                Ok(record) => {
+                    return verify_write(record, &request.domain, &expected, None, expected_ttl)
+                }
                 Err(failure) if failure.retryable && retry < self.max_retries => {
                     self.pause(&rpc.method, retry, &failure).await;
                     let records = self.list_records(&request.domain).await?;
                     if let Some(record) = records.into_iter().find(|record| {
                         record_key(record, &request.domain).as_ref() == Some(&expected)
                     }) {
-                        return Ok(record);
+                        return verify_write(
+                            record,
+                            &request.domain,
+                            &expected,
+                            None,
+                            expected_ttl,
+                        );
                     }
                     retry += 1;
                 }
@@ -243,7 +266,12 @@ impl Client {
         }
     }
 
-    pub(crate) async fn edit_record(&self, request: AddRecordRequest, id: &str) -> Result<()> {
+    pub(crate) async fn edit_record(
+        &self,
+        request: AddRecordRequest,
+        id: &str,
+        expected_ttl: Option<u32>,
+    ) -> Result<()> {
         let expected = RecordKey::from(&request);
         let mut params = serde_json::to_value(&request).map_err(|_| Error::InvalidRequest)?;
         if let Some(fields) = params.as_object_mut() {
@@ -253,7 +281,7 @@ impl Client {
         let record = self
             .call_api(JsonRpcRequest::new("edit-record", params))
             .await?;
-        verify_write(record, &request.domain, &expected, Some(id))?;
+        verify_write(record, &request.domain, &expected, Some(id), expected_ttl)?;
         Ok(())
     }
 
@@ -288,9 +316,11 @@ fn verify_write(
     zone: &str,
     expected: &RecordKey,
     id: Option<&str>,
+    expected_ttl: Option<u32>,
 ) -> Result<DnsRecord> {
     if valid_id(&record.id)
         && id.is_none_or(|id| id == record.id)
+        && expected_ttl.is_none_or(|ttl| record.ttl == Some(ttl))
         && record_key(&record, zone).as_ref() == Some(expected)
     {
         Ok(record)

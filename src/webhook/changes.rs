@@ -3,8 +3,10 @@ use super::{
     types::{Changes, Endpoint},
 };
 use crate::{
-    config::{valid_dns_name, Config},
-    dns::{canonical_target, managed, record_key, relative_name, stored_name, RecordKey},
+    config::Config,
+    dns::{
+        canonical_target, managed, record_key, relative_name, stored_name, valid_owner, RecordKey,
+    },
     error::{Error, Result},
     njalla::{AddRecordRequest, Client, RemoveRecordRequest},
 };
@@ -21,7 +23,7 @@ fn entries(endpoint: Endpoint, write: bool) -> Result<Vec<Entry>> {
     let invalid = || Error::InvalidRequest;
     let name = Config::normalize_domain(&endpoint.dns_name);
     let kind = endpoint.record_type.to_ascii_uppercase();
-    if !valid_dns_name(&name, true)
+    if !valid_owner(&name)
         || !managed(&kind)
         || endpoint.targets.is_empty()
         || endpoint.set_identifier.is_some_and(|id| !id.is_empty())
@@ -78,7 +80,8 @@ fn entries(endpoint: Endpoint, write: bool) -> Result<Vec<Entry>> {
                     return Err(invalid());
                 }
             }
-            if kind == "MX" && (priority.is_none() || write && priority == Some(0))
+            if kind == "MX"
+                && (priority.is_none() || write && (priority == Some(0)) != (target == "."))
                 || kind == "SRV" && (priority.is_none() || weight.is_none() || port.is_none())
             {
                 return Err(invalid());
@@ -190,47 +193,149 @@ struct ZoneChanges {
     obsolete: BTreeSet<RecordKey>,
 }
 
+struct Write {
+    request: AddRecordRequest,
+    edit_id: Option<String>,
+    expected_ttl: Option<u32>,
+}
+
+impl Write {
+    async fn execute(self, client: &Client) -> Result<()> {
+        if let Some(id) = self.edit_id {
+            client
+                .edit_record(self.request, &id, self.expected_ttl)
+                .await
+        } else {
+            client
+                .add_record_with_ttl(self.request, self.expected_ttl)
+                .await?;
+            Ok(())
+        }
+    }
+}
+
 #[derive(Default)]
-struct Operations {
-    writes: Vec<(AddRecordRequest, Option<String>)>,
+struct Transition {
+    deletes: Vec<RemoveRecordRequest>,
+    writes: Vec<Write>,
+}
+
+#[derive(Default)]
+pub(super) struct Operations {
+    writes: Vec<Write>,
+    transitions: Vec<Transition>,
     deletes: Vec<RemoveRecordRequest>,
 }
 
-impl ResolvedBatch {
-    pub(super) async fn apply(self, client: &Client) -> Result<()> {
-        let mut ops = Operations::default();
-        // Plan every affected zone before sending any mutation.
-        for (zone, changes) in self.0 {
-            changes.plan(&zone, client, &mut ops).await?;
-            if ops.writes.len() + ops.deletes.len() > MAX_BATCH_TARGETS {
-                return Err(Error::ServiceUnavailable);
+impl Operations {
+    fn len(&self) -> usize {
+        self.writes.len()
+            + self.deletes.len()
+            + self
+                .transitions
+                .iter()
+                .map(|step| step.deletes.len() + step.writes.len())
+                .sum::<usize>()
+    }
+
+    pub(super) async fn execute(self, client: &Client) -> Result<()> {
+        for write in self.writes {
+            write.execute(client).await?;
+        }
+        for transition in self.transitions {
+            for request in transition.deletes {
+                client.remove_record(request).await?;
+            }
+            for write in transition.writes {
+                write.execute(client).await?;
             }
         }
-        for (request, edit_id) in ops.writes {
-            if let Some(id) = edit_id {
-                client.edit_record(request, &id).await?;
-            } else {
-                client.add_record(request).await?;
-            }
-        }
-        for request in ops.deletes {
+        for request in self.deletes {
             client.remove_record(request).await?;
         }
         Ok(())
     }
 }
 
+impl ResolvedBatch {
+    pub(super) async fn plan(self, client: &Client) -> Result<Operations> {
+        let mut ops = Operations::default();
+        let mut count = 0;
+        for (zone, changes) in self.0 {
+            let planned = changes.plan(&zone, client).await?;
+            count += planned.len();
+            if count > MAX_BATCH_TARGETS {
+                return Err(Error::ServiceUnavailable);
+            }
+            ops.writes.extend(planned.writes);
+            ops.transitions.extend(planned.transitions);
+            ops.deletes.extend(planned.deletes);
+        }
+        Ok(ops)
+    }
+}
+
 impl ZoneChanges {
-    async fn plan(self, zone: &str, client: &Client, ops: &mut Operations) -> Result<()> {
+    async fn plan(self, zone: &str, client: &Client) -> Result<Operations> {
+        let mut desired_kinds = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut desired_cnames = BTreeSet::new();
+        for key in self.desired.keys() {
+            desired_kinds
+                .entry(&key.name)
+                .or_default()
+                .insert(key.kind.as_str());
+            if key.kind == "CNAME" && !desired_cnames.insert(&key.name) {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        if desired_cnames
+            .iter()
+            .any(|name| desired_kinds[*name].len() > 1)
+        {
+            return Err(Error::InvalidRequest);
+        }
+
         let mut current = BTreeMap::<RecordKey, Vec<_>>::new();
-        let mut kinds_by_name = BTreeMap::<_, BTreeSet<_>>::new();
         let mut cnames = BTreeMap::<_, Vec<_>>::new();
+        let mut transitions = BTreeMap::<_, Transition>::new();
+        let mut consumed = BTreeSet::new();
         for record in client.list_records(zone).await? {
             let kind = record.record_type.to_ascii_uppercase();
-            let name = stored_name(&record.name, zone, &kind).ok_or(Error::UpstreamResponse)?;
-            kinds_by_name.entry(name).or_default().insert(kind.clone());
-            if managed(&kind) {
-                let key = record_key(&record, zone).ok_or(Error::UpstreamResponse)?;
+            let key = if managed(&kind) {
+                Some(record_key(&record, zone).ok_or(Error::UpstreamResponse)?)
+            } else {
+                None
+            };
+            let name = match &key {
+                Some(key) => key.name.clone(),
+                None => stored_name(&record.name, zone, &kind).ok_or(Error::UpstreamResponse)?,
+            };
+            if let Some(kinds) = desired_kinds.get(&name) {
+                let has_cname = kinds.contains("CNAME");
+                if has_cname != (kind == "CNAME") {
+                    // Only an explicit CNAME/address replacement can remove blockers first.
+                    let address_transition = if has_cname {
+                        matches!(kind.as_str(), "A" | "AAAA")
+                    } else {
+                        kinds.iter().all(|kind| matches!(*kind, "A" | "AAAA"))
+                    };
+                    if !address_transition
+                        || !key.as_ref().is_some_and(|key| self.obsolete.contains(key))
+                    {
+                        return Err(Error::InvalidRequest);
+                    }
+                    transitions
+                        .entry(name)
+                        .or_default()
+                        .deletes
+                        .push(RemoveRecordRequest {
+                            domain: zone.to_owned(),
+                            id: record.id,
+                        });
+                    continue;
+                }
+            }
+            if let Some(key) = key {
                 if kind == "CNAME" {
                     cnames
                         .entry(key.name.clone())
@@ -244,32 +349,12 @@ impl ZoneChanges {
             }
         }
 
-        let mut consumed = BTreeSet::new();
-        let mut desired_kinds = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut desired_cnames = BTreeSet::new();
-        for key in self.desired.keys() {
-            desired_kinds
-                .entry(&key.name)
-                .or_default()
-                .insert(key.kind.as_str());
-            if key.kind == "CNAME" && !desired_cnames.insert(&key.name) {
-                return Err(Error::InvalidRequest);
-            }
-        }
-
+        let mut ops = Operations::default();
         for (key, ttl) in &self.desired {
-            if key.kind == "CNAME"
-                && (desired_kinds
-                    .get(&key.name)
-                    .is_some_and(|kinds| kinds.len() > 1)
-                    || kinds_by_name
-                        .get(&key.name)
-                        .is_some_and(|kinds| kinds.iter().any(|kind| kind != "CNAME")))
-                || key.kind != "CNAME" && cnames.contains_key(&key.name)
-            {
-                return Err(Error::InvalidRequest);
-            }
-
+            let writes = match transitions.get_mut(&key.name) {
+                Some(transition) => &mut transition.writes,
+                None => &mut ops.writes,
+            };
             let request = |ttl| AddRecordRequest {
                 domain: zone.to_owned(),
                 name: if key.name.is_empty() {
@@ -287,7 +372,11 @@ impl ZoneChanges {
             if let Some(existing) = current.get(key) {
                 for (id, old_ttl) in existing {
                     if let Some(ttl) = ttl.filter(|ttl| Some(*ttl) != *old_ttl) {
-                        ops.writes.push((request(ttl), Some(id.clone())));
+                        writes.push(Write {
+                            request: request(ttl),
+                            edit_id: Some(id.clone()),
+                            expected_ttl: Some(ttl),
+                        });
                     }
                 }
             } else if key.kind == "CNAME" && cnames.contains_key(&key.name) {
@@ -302,10 +391,17 @@ impl ZoneChanges {
                     .get(previous)
                     .and_then(|records| records.first())
                     .and_then(|(_, ttl)| *ttl);
-                ops.writes
-                    .push((request(ttl.or(old_ttl).unwrap_or(3600)), Some(id.clone())));
+                writes.push(Write {
+                    request: request(ttl.or(old_ttl).unwrap_or(3600)),
+                    edit_id: Some(id.clone()),
+                    expected_ttl: *ttl,
+                });
             } else {
-                ops.writes.push((request(ttl.unwrap_or(3600)), None));
+                writes.push(Write {
+                    request: request(ttl.unwrap_or(3600)),
+                    edit_id: None,
+                    expected_ttl: *ttl,
+                });
             }
         }
 
@@ -324,6 +420,7 @@ impl ZoneChanges {
                 }
             }
         }
-        Ok(())
+        ops.transitions.extend(transitions.into_values());
+        Ok(ops)
     }
 }
