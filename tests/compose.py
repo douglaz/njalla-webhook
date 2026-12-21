@@ -32,9 +32,10 @@ def check_listener(config, host, port, published):
 
 
 default = service()
+# The webhook manages all Njalla account domains with either an unset or empty filter.
 assert default["environment"].get("DOMAIN_FILTER") is None
-check_listener(default, "all", 8888, 8888)
 assert service(DOMAIN_FILTER="")["environment"]["DOMAIN_FILTER"] == ""
+check_listener(default, "all", 8888, 8888)
 
 custom = service(DOMAIN_FILTER="example.test", WEBHOOK_HOST="loopback",
                  WEBHOOK_PORT="8081", WEBHOOK_EXTERNAL_PORT="9081")

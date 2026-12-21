@@ -118,7 +118,8 @@ impl Config {
                 }
                 Ok(domains)
             })
-            .transpose()?;
+            .transpose()?
+            .filter(|domains| !domains.is_empty());
 
         let records_timeout = seconds("GET_RECORDS_TIMEOUT_SECS", "0", 0)?;
         let request_timeout = seconds("WEBHOOK_REQUEST_TIMEOUT_SECS", "60", 1)?;
@@ -255,12 +256,13 @@ mod tests {
     }
 
     #[test]
-    fn optional_allowlist_preserves_an_explicitly_empty_value() {
+    fn domain_filter_is_unrestricted_without_nonblank_entries() {
         for (value, expected) in [
             (None, None),
-            (Some(""), Some(vec![])),
-            (Some(" , , "), Some(vec![])),
-            (Some("  "), Some(vec![])),
+            (Some(""), None),
+            (Some(",,,"), None),
+            (Some(" , , "), None),
+            (Some("  \t"), None),
             (Some("example.test,"), Some(vec!["example.test".to_owned()])),
         ] {
             let config = test_config("https://example.test/api", value.map(|value| vec![value]));

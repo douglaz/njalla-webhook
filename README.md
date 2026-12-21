@@ -77,7 +77,7 @@ docker logs njalla-webhook
 With `docker-compose.yml`, set `NJALLA_API_TOKEN` in your environment or Compose
 `.env` file before running `docker compose up -d`. To opt into a zone allowlist,
 set `DOMAIN_FILTER=example.com,example.org` in the same place. Leave the variable
-unset to manage all account zones. An explicit empty value denies all zones.
+unset or empty to manage all domains in your Njalla account.
 
 Compose binds the webhook to all container interfaces by default and publishes
 it on host loopback. Use `WEBHOOK_HOST` and `WEBHOOK_PORT` to override the
@@ -123,10 +123,12 @@ nix build
 | `NJALLA_RETRY_BASE_MS` | Exponential backoff base, 1 to 10,000 ms (0 also allowed when retries are disabled). Each delay is capped at 10 seconds | `500` | No |
 | `RUST_LOG` | Application log level | `info` | No |
 
-The domain filter ignores blank comma-separated entries. An omitted filter uses
-all account zones. A filter with only blank entries returns an empty inventory
-and denies writes. The Njalla client uses `HTTPS_PROXY` and `NO_PROXY` for HTTPS
-egress.
+Leaving `DOMAIN_FILTER` unset or empty manages all domains in your Njalla
+account, matching `external-dns --domain-filter=""` and the Compose configuration.
+The webhook ignores blank comma-separated entries, so values containing only
+whitespace or commas also manage all account domains.
+
+The Njalla client uses `HTTPS_PROXY` and `NO_PROXY` for HTTPS egress.
 
 Set `GET_RECORDS_TIMEOUT_SECS` below the client deadline so the webhook can return
 HTTP 504 before external-dns gives up. The Nix-built image probes `localhost:8888/healthz` by default. Update the deployment's probe if you change

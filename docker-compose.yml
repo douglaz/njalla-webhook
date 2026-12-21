@@ -9,9 +9,8 @@ services:
       # Required: Your Njalla API token
       NJALLA_API_TOKEN: ${NJALLA_API_TOKEN:?Set NJALLA_API_TOKEN}
 
-      # Optional: Comma-separated list of domains to manage
-      # Set in the environment or .env to opt in. Unset manages all account zones.
-      # An explicitly empty value denies all zones.
+      # Set a comma-separated list of domains in the environment or .env.
+      # Leave unset or empty to manage all domains in your Njalla account.
       DOMAIN_FILTER:
 
       # Webhook server configuration

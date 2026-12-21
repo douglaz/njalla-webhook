@@ -993,26 +993,59 @@ async fn batch_target_limit_is_checked_before_lookup() {
 }
 
 #[tokio::test]
-async fn explicitly_empty_allowlist_returns_no_inventory_and_denies_writes() {
+async fn explicitly_empty_domain_filter_allows_reads_and_writes_in_all_account_zones() {
     let server = MockServer::start().await;
-    let app = app(&server, Some(vec![]));
+    mock(&server, |request| {
+        match request["method"].as_str().unwrap() {
+            "list-domains" => reply(
+                &request,
+                json!({"domains": [
+                    {"name": "example.test", "status": "active"},
+                    {"name": "other.test", "status": "active"}
+                ]}),
+            ),
+            "list-records" => reply(
+                &request,
+                json!({"records": [record("existing", "@", "A", &address(1))]}),
+            ),
+            "add-record" => {
+                let mut added = request["params"].clone();
+                added["id"] = json!("added");
+                reply(&request, added)
+            }
+            _ => panic!("unexpected RPC method"),
+        }
+    })
+    .await;
+
+    let app = app(&server, Some(vec![""]));
     let response = request(app.clone(), "GET", "/records", None).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json_body(response).await, json!([]));
-    let body = json!({"create": [endpoint("example.test", "A", &[address(1)])]});
+    let inventory: Vec<Endpoint> = serde_json::from_value(json_body(response).await).unwrap();
+    let names: Vec<_> = inventory
+        .iter()
+        .map(|record| record.dns_name.as_str())
+        .collect();
+    assert_eq!(names, ["example.test", "other.test"]);
+
+    let body = json!({"create": [
+        endpoint("www.example.test", "A", &[address(2)]),
+        endpoint("www.other.test", "A", &[address(2)])
+    ]});
     assert_eq!(
-        request(app.clone(), "POST", "/records", Some(body))
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
+        request(app, "POST", "/records", Some(body)).await.status(),
+        StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        request(app, "GET", "/records?zone=example.test", None)
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert!(server.received_requests().await.unwrap().is_empty());
+    let written_zones: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|rpc| rpc.body_json::<Value>().unwrap())
+        .filter(|rpc| rpc["method"] == "add-record")
+        .map(|rpc| rpc["params"]["domain"].clone())
+        .collect();
+    assert_eq!(written_zones, ["example.test", "other.test"]);
 }
 
 #[tokio::test]
