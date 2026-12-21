@@ -8,6 +8,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: full
@@ -19,6 +22,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
@@ -27,10 +32,10 @@ jobs:
         run: nix develop -c cargo fmt --all -- --check
 
       - name: Run clippy
-        run: nix develop -c cargo clippy --all-targets --all-features -- -D warnings
+        run: nix develop -c cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run cargo check
-        run: nix develop -c cargo check --all-targets
+        run: nix develop -c cargo check --locked --all-targets
 
   test:
     name: Test
@@ -38,15 +43,17 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
 
       - name: Run tests
-        run: nix develop -c cargo test --all-features
+        run: nix develop -c cargo test --locked --all-targets --all-features
 
       - name: Run doc tests
-        run: nix develop -c cargo test --doc
+        run: nix develop -c cargo test --locked --doc
 
   build:
     name: Build
@@ -60,6 +67,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
@@ -67,9 +76,9 @@ jobs:
       - name: Build binary
         run: |
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            nix build .#default
+            nix build --no-write-lock-file .#default
           else
-            nix develop -c cargo build --release --target ${{ matrix.target }}
+            nix develop -c cargo build --locked --release --target ${{ matrix.target }}
           fi
 
       - name: Upload binary artifact
@@ -91,12 +100,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v22
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -107,7 +115,7 @@ jobs:
 
       - name: Build Docker image with Nix
         run: |
-          nix build .#dockerImage
+          nix build --no-write-lock-file .#dockerImage
           docker load < result
 
       - name: Get image metadata
@@ -115,9 +123,9 @@ jobs:
         run: |
           # Get the image ID of njalla-webhook specifically
           IMAGE_ID=$(docker images njalla-webhook:latest --format '{{.ID}}')
-          echo "IMAGE_ID=$IMAGE_ID" >> $GITHUB_OUTPUT
-          REPO_LOWER=$(echo ${{ github.repository }} | tr '[:upper:]' '[:lower:]')
-          echo "REPO_LOWER=$REPO_LOWER" >> $GITHUB_OUTPUT
+          echo "IMAGE_ID=$IMAGE_ID" >> "$GITHUB_OUTPUT"
+          REPO_LOWER=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "REPO_LOWER=$REPO_LOWER" >> "$GITHUB_OUTPUT"
 
       - name: Generate Docker tags
         id: tags
@@ -127,7 +135,6 @@ jobs:
 
           # Get current date for date-based tags
           DATE=$(date -u +%Y%m%d)
-          DATE_TIME=$(date -u +%Y%m%d-%H%M%S)
 
           # Always tag with commit SHA (both formats)
           TAGS="ghcr.io/${REPO_LOWER}:sha-${GITHUB_SHA::7}"
@@ -135,7 +142,7 @@ jobs:
           TAGS="${TAGS},ghcr.io/${REPO_LOWER}:${GITHUB_SHA}"
 
           # Tag with branch name if not a tag
-          if [[ "${{ github.ref }}" == "refs/heads/"* ]]; then
+          if [[ "$GITHUB_REF" == "refs/heads/"* ]]; then
             BRANCH=${GITHUB_REF##*/}
             TAGS="${TAGS},ghcr.io/${REPO_LOWER}:${BRANCH}"
             TAGS="${TAGS},ghcr.io/${REPO_LOWER}:${BRANCH}-${DATE}"
@@ -147,14 +154,14 @@ jobs:
           fi
 
           # Tag with version if it's a tag
-          if [[ "${{ github.ref }}" == "refs/tags/"* ]]; then
+          if [[ "$GITHUB_REF" == "refs/tags/"* ]]; then
             VERSION=${GITHUB_REF##*/}
             TAGS="${TAGS},ghcr.io/${REPO_LOWER}:${VERSION}"
             # Also tag as latest for version tags
             TAGS="${TAGS},ghcr.io/${REPO_LOWER}:latest"
           fi
 
-          echo "TAGS=$TAGS" >> $GITHUB_OUTPUT
+          echo "TAGS=$TAGS" >> "$GITHUB_OUTPUT"
 
       - name: Push Docker images
         run: |
@@ -163,8 +170,8 @@ jobs:
 
           for TAG in "${TAG_ARRAY[@]}"; do
             echo "Tagging and pushing $TAG"
-            docker tag $IMAGE_ID $TAG
-            docker push $TAG
+            docker tag "$IMAGE_ID" "$TAG"
+            docker push "$TAG"
           done
 
   release:
@@ -174,10 +181,12 @@ jobs:
     needs: [check, test, build, docker]
     permissions:
       contents: write
-      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -188,23 +197,28 @@ jobs:
       - name: Create tarball
         run: |
           cd artifacts
-          tar -czf njalla-webhook-${{ github.ref_name }}-x86_64-linux.tar.gz njalla-webhook
+          chmod 755 njalla-webhook
+          tar -czf "njalla-webhook-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" njalla-webhook
           cd ..
 
       - name: Generate release notes
         run: |
-          echo "# Njalla Webhook Provider ${{ github.ref_name }}" > RELEASE_NOTES.md
+          echo "# Njalla Webhook Provider ${GITHUB_REF_NAME}" > RELEASE_NOTES.md
           echo "" >> RELEASE_NOTES.md
           echo "## Docker Image" >> RELEASE_NOTES.md
           echo "\`\`\`bash" >> RELEASE_NOTES.md
-          echo "docker pull ghcr.io/${{ github.repository }}:${{ github.ref_name }}" >> RELEASE_NOTES.md
+          echo "docker pull ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_REF_NAME}" >> RELEASE_NOTES.md
           echo "\`\`\`" >> RELEASE_NOTES.md
           echo "" >> RELEASE_NOTES.md
           echo "## Binary Download" >> RELEASE_NOTES.md
           echo "Download the pre-built binary from the assets below." >> RELEASE_NOTES.md
           echo "" >> RELEASE_NOTES.md
           echo "## Changelog" >> RELEASE_NOTES.md
-          git log --oneline --no-merges $(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")..HEAD >> RELEASE_NOTES.md || echo "First release" >> RELEASE_NOTES.md
+          if previous=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null); then
+            git log --oneline --no-merges "$previous..HEAD" >> RELEASE_NOTES.md
+          else
+            echo "First release" >> RELEASE_NOTES.md
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3

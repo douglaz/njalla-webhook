@@ -67,6 +67,8 @@ metadata:
     app: njalla-webhook
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: njalla-webhook
@@ -75,11 +77,18 @@ spec:
       labels:
         app: njalla-webhook
     spec:
+      terminationGracePeriodSeconds: 65
       containers:
       - name: njalla-webhook
         # Use a specific version tag for production
         image: ghcr.io/douglaz/njalla-webhook:latest
         imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities:
+            drop: ["ALL"]
         ports:
         - name: http
           containerPort: 8888
@@ -93,7 +102,7 @@ spec:
               key: api-token
         # Webhook server configuration
         - name: WEBHOOK_HOST
-          value: "0.0.0.0"
+          value: "all"
         - name: WEBHOOK_PORT
           value: "8888"
         # IMPORTANT: Update with your domains

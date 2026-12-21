@@ -1,61 +1,80 @@
-mod config;
-mod error;
-mod middleware;
-mod njalla;
-mod webhook;
-
 use anyhow::Result;
-use axum::{middleware as axum_middleware, serve, Router};
-use std::net::SocketAddr;
-use tokio::net::TcpListener;
-use tower_http::trace::TraceLayer;
-use tracing::info;
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-
-use crate::config::Config;
-use crate::webhook::routes;
+use axum::serve;
+use njalla_webhook::{
+    webhook::{handlers::WebhookHandler, routes},
+    Config, NjallaClient,
+};
+use std::sync::Arc;
+use tokio::{net::TcpListener, signal};
+use tracing_subscriber::{
+    filter::{filter_fn, FilterExt},
+    fmt,
+    prelude::*,
+    EnvFilter,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize configuration
     let config = Config::from_env()?;
-
-    // Initialize tracing
     tracing_subscriber::registry()
-        .with(fmt::layer())
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(
+            fmt::layer().with_filter(
+                EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new("info"))
+                    .and(filter_fn(|metadata| {
+                        metadata.target().starts_with("njalla_webhook::")
+                    })),
+            ),
+        )
         .init();
 
-    info!("Starting Njalla webhook provider");
-    info!(
-        "Listening on {}:{}",
-        config.webhook_host, config.webhook_port
-    );
+    let client = NjallaClient::from_config(&config)?;
+    let webhook = TcpListener::bind(config.webhook_addr).await?;
+    let health = match config.health_addr {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let probes = health
+        .as_ref()
+        .map(|_| routes::health_routes(client.clone()));
+    let handler = Arc::new(WebhookHandler::new(client, config));
+    let app = routes::webhook_routes(handler.clone());
+    let (shutdown, stopped) = tokio::sync::watch::channel(false);
+    let wait = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+    };
 
-    // Create Njalla client
-    let njalla_client = njalla::Client::new(
-        &config.njalla_api_token,
-        config.njalla_max_retries,
-        std::time::Duration::from_millis(config.njalla_retry_base_ms),
+    #[cfg(unix)]
+    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    let stop = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            result = signal::ctrl_c() => { result?; }
+            _ = terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        signal::ctrl_c().await?;
+        let _ = shutdown.send(true);
+        Ok::<(), std::io::Error>(())
+    };
+
+    tracing::info!(target: "njalla_webhook::server", "Webhook listener ready");
+    tokio::try_join!(
+        stop,
+        async {
+            serve(webhook, app)
+                .with_graceful_shutdown(wait(stopped.clone()))
+                .await
+        },
+        async {
+            if let Some((health, probes)) = health.zip(probes) {
+                serve(health, probes)
+                    .with_graceful_shutdown(wait(stopped.clone()))
+                    .await?;
+            }
+            Ok(())
+        },
     )?;
-
-    // Build the application
-    let app = Router::new()
-        .merge(routes::create_routes(njalla_client, config.clone()))
-        .layer(axum_middleware::from_fn(
-            middleware::error_handling_middleware,
-        ))
-        .layer(axum_middleware::from_fn(middleware::logging_middleware))
-        .layer(TraceLayer::new_for_http());
-
-    // Create socket address
-    let addr = SocketAddr::new(config.webhook_host.parse()?, config.webhook_port);
-
-    // Start the server
-    let listener = TcpListener::bind(addr).await?;
-    info!("Server started on {}", addr);
-
-    serve(listener, app).await?;
-
+    handler.wait_for_reconciliation().await;
     Ok(())
 }

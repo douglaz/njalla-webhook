@@ -33,34 +33,18 @@
             lockFile = ./Cargo.lock;
           };
 
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-            rustToolchain
-          ];
-
-          buildInputs = with pkgs; [
-            openssl
-            openssl.dev
-          ] ++ lib.optionals stdenv.isDarwin [
-            darwin.apple_sdk.frameworks.Security
-            darwin.apple_sdk.frameworks.SystemConfiguration
-          ];
+          nativeBuildInputs = [ rustToolchain ];
 
           # Build for musl target for static linking
           CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${pkgs.pkgsStatic.stdenv.cc}/bin/${pkgs.pkgsStatic.stdenv.cc.targetPrefix}cc";
-
-          # Set OpenSSL environment variables for static linking
-          OPENSSL_STATIC = "1";
-          OPENSSL_LIB_DIR = "${pkgs.pkgsStatic.openssl}/lib";
-          OPENSSL_INCLUDE_DIR = "${pkgs.pkgsStatic.openssl.dev}/include";
 
           # Skip tests during build (can run separately)
           doCheck = false;
 
           meta = with pkgs.lib; {
             description = "Njalla DNS webhook provider for external-dns";
-            homepage = "https://github.com/yourusername/njalla-webhook";
+            homepage = "https://github.com/douglaz/njalla-webhook";
             license = licenses.mit;
           };
         };
@@ -79,52 +63,33 @@
               name = "image-root";
               paths = [
                 njalla-webhook
-                pkgs.bashInteractive
-                pkgs.coreutils
-                pkgs.curl
                 pkgs.wget
                 pkgs.cacert
-                pkgs.jq
-                pkgs.netcat
-                pkgs.procps
-                pkgs.htop
-                pkgs.vim
-                pkgs.less
-                pkgs.gnugrep
-                pkgs.gawk
-                pkgs.gnused
-                pkgs.findutils
-                pkgs.which
-                pkgs.net-tools
-                pkgs.iputils
-                pkgs.dnsutils
-                pkgs.gnutar
-                pkgs.file
-                pkgs.busybox  # Fallback for any missing tools
+                (pkgs.writeShellScriptBin "njalla-webhook-healthcheck" (builtins.readFile ./healthcheck.sh))
               ];
               pathsToLink = [ "/bin" "/etc" "/share" ];
             };
 
             config = {
+              User = "65532:65532";
               Cmd = [ "/bin/njalla-webhook" ];
               ExposedPorts = {
                 "8888/tcp" = {};
               };
               Env = [
                 "RUST_LOG=info"
-                "WEBHOOK_HOST=0.0.0.0"
+                "WEBHOOK_HOST=all"
                 "WEBHOOK_PORT=8888"
                 "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-                "SYSTEM_CERTIFICATE_PATH=${pkgs.cacert}/etc/ssl/certs"
-                "PATH=/bin:/usr/bin:/usr/local/bin"
+                "PATH=/bin"
               ];
               Labels = {
-                "org.opencontainers.image.source" = "https://github.com/yourusername/njalla-webhook";
+                "org.opencontainers.image.source" = "https://github.com/douglaz/njalla-webhook";
                 "org.opencontainers.image.description" = "Njalla DNS webhook provider for external-dns";
                 "org.opencontainers.image.licenses" = "MIT";
               };
               Healthcheck = {
-                Test = ["CMD" "/bin/wget" "--no-verbose" "--tries=1" "--spider" "http://localhost:8888/healthz"];
+                Test = [ "CMD" "/bin/njalla-webhook-healthcheck" ];
                 Interval = 30000000000; # 30 seconds in nanoseconds
                 Timeout = 5000000000;   # 5 seconds in nanoseconds
                 Retries = 3;
@@ -142,9 +107,6 @@
             cargo-edit
             cargo-audit
             cargo-outdated
-            pkg-config
-            openssl
-            openssl.dev
 
             # Development tools
             just
@@ -159,12 +121,6 @@
 
           RUST_BACKTRACE = "full";
           RUST_LOG = "debug";
-
-          # Set OpenSSL environment variables
-          OPENSSL_DIR = "${pkgs.openssl.dev}";
-          OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
-          OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
-          PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
 
           shellHook = ''
             echo "🦀 Njalla Webhook Development Environment"
@@ -205,12 +161,15 @@
             touch $out
           '';
 
-          # Clippy check
-          clippy = pkgs.runCommand "clippy-check" {} ''
-            cd ${./.}
-            ${rustToolchain}/bin/cargo clippy --all-targets --all-features -- -D warnings
-            touch $out
-          '';
+          # Reuse the package's vendored dependencies and target toolchain.
+          clippy = njalla-webhook.overrideAttrs (_: {
+            buildPhase = ''
+              runHook preBuild
+              cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+              runHook postBuild
+            '';
+            installPhase = "mkdir -p $out";
+          });
         };
       }
     );

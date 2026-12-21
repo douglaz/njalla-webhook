@@ -1,4 +1,5 @@
 pub mod config;
+mod dns;
 pub mod error;
 pub mod njalla;
 pub mod webhook;
