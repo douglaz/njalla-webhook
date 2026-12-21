@@ -1,16 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-// External-DNS webhook types based on the specification
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DomainFilter {
-    pub include: Option<Vec<String>>,
-    pub exclude: Option<Vec<String>>,
-    pub regex: Option<Vec<String>>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Endpoint {
     #[serde(rename = "dnsName")]
@@ -39,7 +29,7 @@ pub struct ProviderSpecific {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Changes {
     #[serde(default, alias = "Create", deserialize_with = "null_as_empty_vec")]
     pub create: Vec<Endpoint>,
@@ -67,14 +57,8 @@ pub struct GetRecordsQuery {
     pub zone_name: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Serialize)]
-pub struct GetRecordsResponse {
-    pub endpoints: Vec<Endpoint>,
-}
-
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ApplyChangesRequest {
     // Prefer wrapped requests first so Serde does not eagerly accept them as an empty Direct request.
     Wrapped {
@@ -94,12 +78,6 @@ impl ApplyChangesRequest {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Serialize)]
-pub struct AdjustEndpointsResponse {
-    pub endpoints: Vec<Endpoint>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct HealthResponse {
     pub status: String,
@@ -109,7 +87,6 @@ pub struct HealthResponse {
 // Helper implementations
 
 impl Endpoint {
-    #[allow(dead_code)]
     pub fn new(dns_name: String, record_type: String, targets: Vec<String>) -> Self {
         Self {
             dns_name,
@@ -122,37 +99,9 @@ impl Endpoint {
         }
     }
 
-    #[allow(dead_code)]
     pub fn with_ttl(mut self, ttl: i64) -> Self {
         self.record_ttl = Some(ttl);
         self
-    }
-
-    pub fn from_njalla_record(record: &crate::njalla::DnsRecord, zone: &str) -> Self {
-        let dns_name = if record.name.is_empty() || record.name == "@" {
-            zone.to_string()
-        } else if record.name.ends_with(zone) {
-            record.name.clone()
-        } else {
-            format!("{}.{}", record.name, zone)
-        };
-
-        Self {
-            dns_name,
-            targets: vec![record.content.clone()],
-            record_type: record.record_type.clone(),
-            set_identifier: None,
-            record_ttl: record.ttl.map(|ttl| ttl as i64),
-            labels: HashMap::new(),
-            provider_specific: if let Some(priority) = record.priority {
-                vec![ProviderSpecific {
-                    name: "priority".to_string(),
-                    value: priority.to_string(),
-                }]
-            } else {
-                Vec::new()
-            },
-        }
     }
 }
 
@@ -173,8 +122,8 @@ mod tests {
     fn sample_endpoint(name: &str) -> serde_json::Value {
         json!({
             "dnsName": name,
-            "targets": ["192.0.2.10"],
-            "recordType": "A"
+            "targets": ["target.example.test"],
+            "recordType": "CNAME"
         })
     }
 

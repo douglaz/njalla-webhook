@@ -10,62 +10,54 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Njalla API error: {0}")]
-    NjallaApi(String),
+    #[error("Njalla transport failed")]
+    Transport,
+    #[error("Njalla returned HTTP {0}")]
+    UpstreamStatus(StatusCode),
+    #[error("Njalla returned an RPC error ({0})")]
+    UpstreamRpc(i32),
+    #[error("Invalid Njalla response")]
+    UpstreamResponse,
+    #[error("Njalla response exceeds size limit")]
+    UpstreamTooLarge,
+    #[error("Service unavailable")]
+    ServiceUnavailable,
+    #[error("Gateway timeout")]
+    GatewayTimeout,
+    #[error("Invalid request")]
+    InvalidRequest,
+    #[error("Domain not allowed")]
+    DomainNotAllowed,
+    #[error("Invalid or missing {0}")]
+    Configuration(&'static str),
+}
 
-    #[error("Service unavailable: {0}")]
-    ServiceUnavailable(String),
-
-    #[error("Gateway timeout: {0}")]
-    GatewayTimeout(String),
-
-    #[error("Invalid request: {0}")]
-    InvalidRequest(String),
-
-    #[error("Domain not allowed: {0}")]
-    DomainNotAllowed(String),
-
-    #[error("Record not found: {0}")]
-    #[allow(dead_code)]
-    RecordNotFound(String),
-
-    #[error("Configuration error: {0}")]
-    Configuration(String),
-
-    #[error("Network error: {0}")]
-    Network(#[from] reqwest::Error),
-
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("Internal error: {0}")]
-    Internal(String),
-
-    #[error(transparent)]
-    Other(#[from] anyhow::Error),
+pub(crate) fn error_response(status: StatusCode) -> Response {
+    let message = status.canonical_reason().unwrap_or("Request failed");
+    (
+        status,
+        Json(json!({"error": message, "status": status.as_u16()})),
+    )
+        .into_response()
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let (status, error_message) = match self {
-            Error::NjallaApi(msg) => (StatusCode::BAD_GATEWAY, msg),
-            Error::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
-            Error::GatewayTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, msg),
-            Error::InvalidRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            Error::DomainNotAllowed(msg) => (StatusCode::FORBIDDEN, msg),
-            Error::RecordNotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            Error::Configuration(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
-            Error::Network(e) => (StatusCode::BAD_GATEWAY, e.to_string()),
-            Error::Json(e) => (StatusCode::BAD_REQUEST, e.to_string()),
-            Error::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
-            Error::Other(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        let status = match self {
+            Self::Transport
+            | Self::UpstreamStatus(_)
+            | Self::UpstreamRpc(_)
+            | Self::UpstreamResponse
+            | Self::UpstreamTooLarge => StatusCode::BAD_GATEWAY,
+            Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::GatewayTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::InvalidRequest => StatusCode::BAD_REQUEST,
+            Self::DomainNotAllowed => StatusCode::FORBIDDEN,
+            Self::Configuration(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-
-        let body = Json(json!({
-            "error": error_message,
-            "status": status.as_u16(),
-        }));
-
-        (status, body).into_response()
+        if status.is_server_error() {
+            tracing::warn!(error = %self, "Request failed");
+        }
+        error_response(status)
     }
 }

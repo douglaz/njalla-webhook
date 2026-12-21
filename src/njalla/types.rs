@@ -12,19 +12,17 @@ pub struct JsonRpcRequest {
     pub id: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct JsonRpcResponse<T> {
+#[derive(Deserialize)]
+pub(crate) struct JsonRpcResponse {
     pub jsonrpc: String,
-    pub result: Option<T>,
+    pub result: Option<serde_json::Value>,
     pub error: Option<JsonRpcError>,
     pub id: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct JsonRpcError {
+#[derive(Deserialize)]
+pub(crate) struct JsonRpcError {
     pub code: i32,
-    pub message: String,
-    pub data: Option<serde_json::Value>,
 }
 
 // Njalla domain types
@@ -43,7 +41,10 @@ pub struct DnsRecord {
     pub record_type: String,
     pub content: String,
     pub ttl: Option<u32>,
-    pub priority: Option<u32>,
+    #[serde(rename = "prio", alias = "priority")]
+    pub priority: Option<u16>,
+    pub weight: Option<u16>,
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,16 +55,12 @@ pub struct AddRecordRequest {
     pub record_type: String,
     pub content: String,
     pub ttl: u32,
-    pub priority: Option<u32>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Serialize)]
-pub struct UpdateRecordRequest {
-    pub domain: String,
-    pub id: String,
-    pub content: String,
-    pub ttl: Option<u32>,
+    #[serde(rename = "prio", skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
