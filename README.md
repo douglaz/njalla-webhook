@@ -131,13 +131,15 @@ whitespace or commas also manage all account domains.
 The Njalla client uses `HTTPS_PROXY` and `NO_PROXY` for HTTPS egress.
 
 Set `GET_RECORDS_TIMEOUT_SECS` below the client deadline so the webhook can return
-HTTP 504 before external-dns gives up. The Nix-built image probes `localhost:8888/healthz` by default. Update the deployment's probe if you change
-the listening port or move health routes to a separate listener.
+HTTP 504 before external-dns gives up. The Nix-built image and Compose probe
+`/healthz` on the configured health listener, falling back to the webhook
+listener when no separate health port is configured.
 
 The webhook API trusts its callers. For Kubernetes, prefer a sidecar with the
 webhook bound to loopback and a separate probe port. For a separate Deployment,
-restrict access to the webhook Service to external-dns. Allow enough container
-shutdown time for an in-flight request to reach its deadline.
+restrict access to the webhook Service to external-dns. A write already in
+flight can continue after the webhook returns HTTP 504. Shutdown waits for it
+to settle under the Njalla timeout and retry settings.
 
 ### Example .env file
 

@@ -80,8 +80,7 @@ fn entries(endpoint: Endpoint, write: bool) -> Result<Vec<Entry>> {
                     return Err(invalid());
                 }
             }
-            if kind == "MX"
-                && (priority.is_none() || write && (priority == Some(0)) != (target == "."))
+            if kind == "MX" && (priority.is_none() || write && target == "." && priority != Some(0))
                 || kind == "SRV" && (priority.is_none() || weight.is_none() || port.is_none())
             {
                 return Err(invalid());
@@ -238,19 +237,33 @@ impl Operations {
                 .sum::<usize>()
     }
 
-    pub(super) async fn execute(self, client: &Client) -> Result<()> {
+    pub(super) async fn execute(self, client: &Client, cancelled: impl Fn() -> bool) -> Result<()> {
+        // An operation already in flight must finish, including its upstream
+        // retries and verification. Leave remaining work for reconciliation.
         for write in self.writes {
+            if cancelled() {
+                return Ok(());
+            }
             write.execute(client).await?;
         }
         for transition in self.transitions {
             for request in transition.deletes {
+                if cancelled() {
+                    return Ok(());
+                }
                 client.remove_record(request).await?;
             }
             for write in transition.writes {
+                if cancelled() {
+                    return Ok(());
+                }
                 write.execute(client).await?;
             }
         }
         for request in self.deletes {
+            if cancelled() {
+                return Ok(());
+            }
             client.remove_record(request).await?;
         }
         Ok(())
@@ -284,7 +297,7 @@ impl ZoneChanges {
                 .entry(&key.name)
                 .or_default()
                 .insert(key.kind.as_str());
-            if key.kind == "CNAME" && !desired_cnames.insert(&key.name) {
+            if key.kind == "CNAME" && (key.name.is_empty() || !desired_cnames.insert(&key.name)) {
                 return Err(Error::InvalidRequest);
             }
         }

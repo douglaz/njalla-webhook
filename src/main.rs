@@ -1,6 +1,10 @@
 use anyhow::Result;
 use axum::serve;
-use njalla_webhook::{webhook::routes, Config, NjallaClient};
+use njalla_webhook::{
+    webhook::{handlers::WebhookHandler, routes},
+    Config, NjallaClient,
+};
+use std::sync::Arc;
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::{
     filter::{filter_fn, FilterExt},
@@ -33,7 +37,8 @@ async fn main() -> Result<()> {
     let probes = health
         .as_ref()
         .map(|_| routes::health_routes(client.clone()));
-    let app = routes::create_routes(client, config);
+    let handler = Arc::new(WebhookHandler::new(client, config));
+    let app = routes::webhook_routes(handler.clone());
     let (shutdown, stopped) = tokio::sync::watch::channel(false);
     let wait = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
         let _ = stopped.wait_for(|stopped| *stopped).await;
@@ -70,5 +75,6 @@ async fn main() -> Result<()> {
             Ok(())
         },
     )?;
+    handler.wait_for_reconciliation().await;
     Ok(())
 }

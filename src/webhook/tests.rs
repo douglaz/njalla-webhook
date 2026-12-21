@@ -1,4 +1,8 @@
-use super::{handlers::select_zone, routes::*, types::Endpoint};
+use super::{
+    handlers::{select_zone, WebhookHandler},
+    routes::*,
+    types::Endpoint,
+};
 use crate::{config::test_config, njalla::Client};
 use axum::{
     body::{to_bytes, Body},
@@ -218,8 +222,24 @@ async fn negotiation_and_webhook_response_types_match_external_dns() {
             StatusCode::NOT_ACCEPTABLE,
         ),
         (
-            "application/external.dns.webhook+json; version=\"1\"",
+            "application/external.dns.webhook+json; VERSION=\"1\"",
             StatusCode::OK,
+        ),
+        (
+            "application/external.dns.webhook+json;version=1;profile=\"custom\"",
+            StatusCode::NOT_ACCEPTABLE,
+        ),
+        (
+            "application/external.dns.webhook+json;version=1;profile=\"custom\", */*;q=0.5",
+            StatusCode::OK,
+        ),
+        (
+            "application/external.dns.webhook+json;version=1;profile=\"custom\";q=0, */*;q=0.5",
+            StatusCode::OK,
+        ),
+        (
+            "application/external.dns.webhook+json;version=1;profile=\"custom, */*, other\"",
+            StatusCode::NOT_ACCEPTABLE,
         ),
         ("text/plain, application/*;q=0.5", StatusCode::OK),
     ] {
@@ -267,6 +287,11 @@ async fn records_and_adjust_negotiate_plain_json() {
             "application/json",
         ),
         ("application/json;q=0, */*", WEBHOOK_MEDIA_TYPE),
+        (
+            "application/json;profile=custom, */*;q=0.5",
+            WEBHOOK_MEDIA_TYPE,
+        ),
+        ("application/json;q=1;profile=custom", "application/json"),
     ] {
         for (method, path) in [("GET", "/records"), ("POST", "/adjustendpoints")] {
             let response = app
@@ -297,6 +322,26 @@ async fn records_and_adjust_negotiate_plain_json() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+}
+
+#[tokio::test]
+async fn accept_ranges_without_matching_media_parameters_are_rejected() {
+    let server = MockServer::start().await;
+    let app = app(&server, Some(vec!["example.test"]));
+    for range in ["application/json", "application/*", "*/*"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/records")
+                    .header("accept", format!("{range};profile=custom"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -676,6 +721,78 @@ async fn concurrent_reconciliation_does_not_duplicate_records() {
 }
 
 #[tokio::test]
+async fn retry_after_webhook_timeout_waits_for_the_in_flight_add() {
+    use axum::{routing::post, Json};
+    use tokio::{net::TcpListener, sync::Notify, time};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let zone = Arc::new(Mutex::new(Zone::default()));
+    let add_started = Arc::new(Notify::new());
+    let release_add = Arc::new(Notify::new());
+    let upstream = Router::new().route(
+        "/",
+        post({
+            let zone = zone.clone();
+            let add_started = add_started.clone();
+            let release_add = release_add.clone();
+            move |Json(rpc): Json<Value>| async move {
+                let method = rpc["method"].as_str().unwrap();
+                zone.lock().unwrap().methods.push(method.into());
+                let result = match method {
+                    "list-records" => json!({"records": zone.lock().unwrap().records}),
+                    "add-record" => {
+                        add_started.notify_one();
+                        release_add.notified().await;
+                        let mut record = rpc["params"].clone();
+                        record["id"] = json!("added");
+                        zone.lock().unwrap().records.push(record.clone());
+                        record
+                    }
+                    _ => panic!("unexpected RPC method"),
+                };
+                Json(json!({"jsonrpc": "2.0", "id": rpc["id"], "result": result}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let mut config = test_config(&url, Some(vec!["example.test"]));
+    config.request_timeout = Duration::from_millis(500);
+    config.njalla_max_retries = 0;
+    let handler = Arc::new(WebhookHandler::new(
+        Client::from_config(&config).unwrap(),
+        config,
+    ));
+    let app = webhook_routes(handler.clone());
+    let body = json!({"create": [endpoint("www.example.test", "A", &[address(1)])]});
+    let first = request(app.clone(), "POST", "/records", Some(body.clone()));
+    let (first, started) = tokio::join!(
+        first,
+        time::timeout(Duration::from_secs(1), add_started.notified()),
+    );
+    started.unwrap();
+    assert_eq!(first.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    let retry = request(app, "POST", "/records", Some(body));
+    tokio::pin!(retry);
+    tokio::select! {
+        _ = &mut retry => panic!("retry finished before the first add settled"),
+        _ = handler.wait_for_reconciliation() => panic!("shutdown drain missed the in-flight add"),
+        _ = time::sleep(Duration::from_millis(30)) => {}
+    }
+    assert_eq!(zone.lock().unwrap().methods, ["list-records", "add-record"]);
+    release_add.notify_one();
+    assert_eq!(retry.await.status(), StatusCode::NO_CONTENT);
+    time::timeout(Duration::from_secs(1), handler.wait_for_reconciliation())
+        .await
+        .unwrap();
+    let zone = zone.lock().unwrap();
+    assert_eq!(zone.methods, ["list-records", "add-record", "list-records"]);
+    assert_eq!(zone.records.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn cname_replacements_and_ttl_changes_edit_the_matching_id() {
     let server = MockServer::start().await;
     let zone = stateful(
@@ -847,6 +964,29 @@ async fn explicit_cname_address_transitions_remove_only_blockers_before_adding()
 }
 
 #[tokio::test]
+async fn rejects_an_apex_cname_transition_before_removing_the_apex_address() {
+    let server = MockServer::start().await;
+    let apex = record("apex", "@", "A", &address(1));
+    let zone = stateful(
+        &server,
+        Zone {
+            records: vec![apex.clone()],
+            ..Zone::default()
+        },
+    )
+    .await;
+    let app = app(&server, Some(vec!["example.test"]));
+    let a = endpoint("example.test", "A", &[address(1)]);
+    let cname = endpoint("example.test", "CNAME", &["target.example.test".into()]);
+    let body = json!({"delete": [a], "create": [cname]});
+    let response = request(app, "POST", "/records", Some(body)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let zone = zone.lock().unwrap();
+    assert!(zone.methods.iter().all(|method| method == "list-records"));
+    assert_eq!(zone.records, [apex]);
+}
+
+#[tokio::test]
 async fn deadlines_and_redirects_are_enforced() {
     let target = MockServer::start().await;
     let server = MockServer::start().await;
@@ -980,6 +1120,67 @@ async fn mx_and_srv_identity_includes_per_target_fields() {
     let zone = zone.lock().unwrap();
     assert!(zone.records.iter().any(|record| record["id"] == "keep"));
     assert!(!zone.records.iter().any(|record| record["id"] == "drop"));
+}
+
+#[tokio::test]
+async fn ordinary_zero_preference_mx_round_trips_through_inventory_and_apply() {
+    for legacy in [false, true] {
+        let server = MockServer::start().await;
+        let zone = stateful(&server, Zone::default()).await;
+        let app = app(&server, Some(vec!["example.test"]));
+        let mx = |priority: u16, target: &str| {
+            let name = "mail.example.test";
+            if legacy {
+                let mut mx = endpoint(name, "MX", &[target.into()]);
+                mx["providerSpecific"] =
+                    json!([{"name": "priority", "value": priority.to_string()}]);
+                mx
+            } else {
+                endpoint(name, "MX", &[format!("{priority} {target}")])
+            }
+        };
+        let mut desired = mx(0, "mx.example.test");
+        let create = json!({"create": [desired]});
+        assert_eq!(
+            request(app.clone(), "POST", "/records", Some(create))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let inventory = request(app.clone(), "GET", "/records", None).await;
+        assert_eq!(inventory.status(), StatusCode::OK);
+        let inventory = json_body(inventory).await;
+        assert_eq!(inventory[0]["targets"], json!(["0 mx.example.test"]));
+
+        desired["recordTTL"] = json!(600);
+        let update = json!({"updateOld": inventory, "updateNew": [desired]});
+        assert_eq!(
+            request(app.clone(), "POST", "/records", Some(update))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let invalid = json!({"create": [mx(10, ".")]});
+        assert_eq!(
+            request(app, "POST", "/records", Some(invalid))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let zone = zone.lock().unwrap();
+        assert_eq!(
+            zone.methods,
+            [
+                "list-records",
+                "add-record",
+                "list-records",
+                "list-records",
+                "edit-record"
+            ]
+        );
+        assert_eq!(zone.records[0]["prio"], 0);
+        assert_eq!(zone.records[0]["ttl"], 600);
+    }
 }
 
 #[tokio::test]

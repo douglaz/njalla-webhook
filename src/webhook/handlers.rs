@@ -7,8 +7,11 @@ use crate::{
     error::{Error, Result},
     njalla::Client,
 };
-use std::collections::{BTreeMap, HashSet};
-use tokio::sync::Mutex;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
+use tokio::sync::{oneshot, Mutex};
 
 const MAX_RECORDS_BYTES: usize = 8 * 1024 * 1024;
 
@@ -17,7 +20,7 @@ pub struct WebhookHandler {
     pub(super) config: Config,
     // A reader must not observe a half-applied batch. Mutations hold this lock
     // across snapshot, planning, and application within this process.
-    pub(super) reconciliation: Mutex<()>,
+    reconciliation: Arc<Mutex<()>>,
 }
 
 impl WebhookHandler {
@@ -25,7 +28,7 @@ impl WebhookHandler {
         Self {
             client,
             config,
-            reconciliation: Mutex::new(()),
+            reconciliation: Arc::new(Mutex::new(())),
         }
     }
 
@@ -128,14 +131,28 @@ impl WebhookHandler {
 
         // Validate shape and endpoints before contacting the upstream.
         let batch = changes::Batch::new(changes)?;
-        let _guard = self.reconciliation.lock().await;
+        let guard = Arc::clone(&self.reconciliation).lock_owned().await;
         let zones = self.zones().await?;
         let plan = batch.resolve(&zones)?.plan(&self.client).await?;
         if self.config.dry_run {
             tracing::info!("Validated DNS change batch in dry-run mode");
             return Ok(());
         }
-        plan.execute(&self.client).await
+        let client = self.client.clone();
+        let (reply, result) = oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let outcome = plan.execute(&client, || reply.is_closed()).await;
+            if let Err(Err(error)) = reply.send(outcome) {
+                tracing::warn!(%error, "Write failed after the webhook request ended");
+            }
+        });
+        result.await.map_err(|_| Error::ServiceUnavailable)?
+    }
+
+    /// Wait for an in-flight reconciliation after the HTTP listeners have drained.
+    pub async fn wait_for_reconciliation(&self) {
+        let _guard = self.reconciliation.lock().await;
     }
 
     async fn zones(&self) -> Result<Vec<String>> {

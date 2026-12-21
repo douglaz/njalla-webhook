@@ -65,6 +65,7 @@
                 njalla-webhook
                 pkgs.wget
                 pkgs.cacert
+                (pkgs.writeShellScriptBin "njalla-webhook-healthcheck" (builtins.readFile ./healthcheck.sh))
               ];
               pathsToLink = [ "/bin" "/etc" "/share" ];
             };
@@ -88,7 +89,7 @@
                 "org.opencontainers.image.licenses" = "MIT";
               };
               Healthcheck = {
-                Test = [ "CMD" "/bin/wget" "--no-proxy" "--no-verbose" "--tries=1" "--spider" "http://localhost:8888/healthz" ];
+                Test = [ "CMD" "/bin/njalla-webhook-healthcheck" ];
                 Interval = 30000000000; # 30 seconds in nanoseconds
                 Timeout = 5000000000;   # 5 seconds in nanoseconds
                 Retries = 3;

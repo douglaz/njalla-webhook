@@ -15,16 +15,20 @@ use axum::{
 use std::{sync::Arc, time::Duration};
 use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
 
+const WEBHOOK_ESSENCE: &str = "application/external.dns.webhook+json";
 pub const WEBHOOK_MEDIA_TYPE: &str = "application/external.dns.webhook+json;version=1";
 const JSON_MEDIA_TYPE: &str = "application/json";
 const BODY_LIMIT: usize = 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 8;
 
 pub fn create_routes(client: Client, config: Config) -> Router {
-    let timeout = config.request_timeout;
-    let separate_health = config.health_addr.is_some();
-    let probes = probes(client.clone());
-    let handler = Arc::new(WebhookHandler::new(client, config));
+    webhook_routes(Arc::new(WebhookHandler::new(client, config)))
+}
+
+pub fn webhook_routes(handler: Arc<WebhookHandler>) -> Router {
+    let timeout = handler.config.request_timeout;
+    let separate_health = handler.config.health_addr.is_some();
+    let probes = probes(handler.client.clone());
     let app = Router::new()
         .route("/", get(negotiate))
         .route("/records", get(records).post(apply))
@@ -176,7 +180,7 @@ fn negotiated_json<T: serde::Serialize>(media: &'static str, value: T) -> Respon
 }
 
 fn is_webhook_v1(media: &mime::Mime) -> bool {
-    media.essence_str() == "application/external.dns.webhook+json"
+    media.essence_str() == WEBHOOK_ESSENCE
         && media
             .get_param("version")
             .is_some_and(|version| version == "1")
@@ -193,28 +197,16 @@ fn response_media(headers: &HeaderMap, plain_json: bool) -> Option<&'static str>
     let ranges = accept
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
+        .flat_map(accept_ranges)
         .filter_map(|value| value.trim().parse::<mime::Mime>().ok());
     for range in ranges {
-        let quality = match range.get_param("q") {
-            Some(q) => {
-                let Ok(q) = q.as_str().parse::<f32>() else {
-                    continue;
-                };
-                if !(0.0..=1.0).contains(&q) {
-                    continue;
-                }
-                q
-            }
-            None => 1.0,
+        let Some((quality, versioned)) = match_parameters(&range) else {
+            continue;
         };
         let (v1_specificity, json_specificity) = match range.essence_str() {
             "*/*" => (Some(0), Some(0)),
             "application/*" => (Some(1), Some(1)),
-            _ if is_webhook_v1(&range) => (Some(3), None),
-            "application/external.dns.webhook+json" if range.get_param("version").is_none() => {
-                (Some(2), None)
-            }
+            WEBHOOK_ESSENCE => (Some(if versioned { 3 } else { 2 }), None),
             JSON_MEDIA_TYPE => (None, Some(2)),
             _ => continue,
         };
@@ -236,4 +228,39 @@ fn response_media(headers: &HeaderMap, plain_json: bool) -> Option<&'static str>
     } else {
         None
     }
+}
+
+fn match_parameters(range: &mime::Mime) -> Option<(f32, bool)> {
+    let mut versioned = false;
+    for (name, value) in range.params() {
+        if name == "q" {
+            let quality = value.as_str().parse().ok()?;
+            return (0.0..=1.0)
+                .contains(&quality)
+                .then_some((quality, versioned));
+        }
+        if range.essence_str() != WEBHOOK_ESSENCE || name != "version" || value != "1" || versioned
+        {
+            return None;
+        }
+        versioned = true;
+    }
+    Some((1.0, versioned))
+}
+
+fn accept_ranges(value: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value.split(move |ch| {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch == ',' && !quoted {
+            return true;
+        }
+        false
+    })
 }

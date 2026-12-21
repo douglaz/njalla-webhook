@@ -16,6 +16,8 @@ services:
       # Webhook server configuration
       WEBHOOK_HOST: ${WEBHOOK_HOST:-all}
       WEBHOOK_PORT: ${WEBHOOK_PORT:-8888}
+      WEBHOOK_HEALTH_PORT:
+      WEBHOOK_HEALTH_HOST:
 
       # Logging level: trace, debug, info, warn, error
       RUST_LOG: ${RUST_LOG:-info}
@@ -25,6 +27,12 @@ services:
 
     ports:
       - "127.0.0.1:${WEBHOOK_EXTERNAL_PORT:-8888}:${WEBHOOK_PORT:-8888}"
+
+    healthcheck:
+      test: ["CMD", "/bin/njalla-webhook-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
     restart: unless-stopped
     stop_grace_period: 65s
